@@ -466,3 +466,9 @@
   color: var(--ds-tertiary);
   background: var(--ds-subtle);
 }
+
+.model-hero-actions { display: flex; flex-wrap: wrap; gap: var(--ds-space-2); margin-top: var(--ds-space-4); }
+.model-hero-actions .ds-button[data-variant="secondary"] { color: var(--ds-text); background: var(--ds-field); border: 1px solid var(--ds-border); }
+.model-subview-toolbar { flex-wrap: wrap; }
+.model-subview-toolbar .segmented { min-width: 0; max-width: 100%; }
+.model-subview-toolbar .segmented button { white-space: normal; }

@@ -94,6 +94,7 @@ export function RelationshipCreatePopover({
     try {
       await onSave({
         id: existing?.id,
+        expectedVersion: existing?.editVersion,
         sourceId,
         name,
         source: draft.source,

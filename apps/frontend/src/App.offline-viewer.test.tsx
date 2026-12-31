@@ -24,7 +24,10 @@ describe("App offline export range", () => {
     const menu = openStructureTools();
     await waitFor(() => expect(menu.getByRole("menuitem", { name: "Export interactive viewer…" })).toBeEnabled());
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "customers" } }); expect(screen.getByText("Diagram filter: customers")).toBeVisible();
-    chooseStructureTool("Export interactive viewer…"); await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    chooseStructureTool("Export interactive viewer…");
+    expect(save).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toHaveTextContent("filters and saved views");
+    fireEvent.click(screen.getByRole("button", { name: "Export full snapshot" })); await waitFor(() => expect(save).toHaveBeenCalledOnce());
     const input: SchemaReportExportInput = save.mock.calls[0][0]; expect(input.html).toContain('id="table-1-0"'); expect(input.html).toContain("orders_customer_fk"); expect(input.html).toContain("independent of the app’s Diagram filters");
     expect(capture).not.toHaveBeenCalled(); expect(execute).not.toHaveBeenCalled(); expect(layout).not.toHaveBeenCalled(); expect(domain).not.toHaveBeenCalled();
   });

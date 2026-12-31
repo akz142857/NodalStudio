@@ -24,12 +24,12 @@ pub struct SchemaChangeSet {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SchemaOperation {
+pub struct SchemaOperation<T = String> {
     pub operation_type: OperationType,
     pub object: ObjectKey,
     pub risk: RiskLevel,
-    pub before: Option<String>,
-    pub after: Option<String>,
+    pub before: Option<T>,
+    pub after: Option<T>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +60,15 @@ pub enum OperationType {
     AlterProgram,
     AlterDependencies,
     AlterTable,
+    AddSequence,
+    DropSequence,
+    AlterSequence,
+    AddCustomType,
+    DropCustomType,
+    AlterCustomType,
+    AddExtension,
+    DropExtension,
+    AlterExtension,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -81,7 +90,7 @@ pub struct RiskSummary {
 }
 
 impl RiskSummary {
-    fn record(&mut self, level: RiskLevel) {
+    pub fn record(&mut self, level: RiskLevel) {
         match level {
             RiskLevel::Informational => self.informational += 1,
             RiskLevel::Low => self.low += 1,
@@ -92,45 +101,7 @@ impl RiskSummary {
 }
 
 pub fn diff_snapshots(before: &DatabaseSnapshot, after: &DatabaseSnapshot) -> SchemaChangeSet {
-    let before_tables = table_map(before);
-    let after_tables = table_map(after);
-    let mut operations = Vec::new();
-
-    for (key, table) in &after_tables {
-        match before_tables.get(key) {
-            None => operations.push(SchemaOperation {
-                operation_type: OperationType::AddTable,
-                object: (*key).clone(),
-                risk: RiskLevel::Low,
-                before: None,
-                after: Some(table_summary(table)),
-            }),
-            Some(previous) => diff_table(previous, table, &mut operations),
-        }
-    }
-
-    for (key, table) in &before_tables {
-        if !after_tables.contains_key(key) {
-            operations.push(SchemaOperation {
-                operation_type: OperationType::DropTable,
-                object: (*key).clone(),
-                risk: RiskLevel::High,
-                before: Some(table_summary(table)),
-                after: None,
-            });
-        }
-    }
-
-    diff_views(before, after, &mut operations);
-    diff_enums(before, after, &mut operations);
-    diff_programs(before, after, &mut operations);
-
-    operations.sort_by(|left, right| {
-        left.object.cmp(&right.object).then_with(|| {
-            operation_order(left.operation_type).cmp(&operation_order(right.operation_type))
-        })
-    });
-
+    let operations = compare_objects(before, after);
     let mut risk_summary = RiskSummary::default();
     for operation in &operations {
         risk_summary.record(operation.risk);
@@ -143,6 +114,182 @@ pub fn diff_snapshots(before: &DatabaseSnapshot, after: &DatabaseSnapshot) -> Sc
         created_at: Utc::now(),
         operations,
         risk_summary,
+    }
+}
+
+// Keep the transport summaries used by existing integrations separate from the
+// complete object definitions that authorize reuse of a local review decision.
+trait Evidence: Sized {
+    fn capture(value: &impl Serialize, summary: impl FnOnce() -> String) -> Self;
+
+    // A same-name replacement is represented as Drop + Add. Local review of
+    // either operation requires both definitions, even across separate pages.
+    fn replacement_side(_: &impl Serialize) -> Option<Self> {
+        None
+    }
+
+    fn json(value: &impl Serialize) -> Self {
+        Self::capture(value, || {
+            serde_json::to_string(value).expect("serializable schema metadata")
+        })
+    }
+}
+
+impl Evidence for String {
+    fn capture(_: &impl Serialize, summary: impl FnOnce() -> String) -> Self {
+        summary()
+    }
+}
+
+impl Evidence for serde_json::Value {
+    fn replacement_side(value: &impl Serialize) -> Option<Self> {
+        Some(Self::json(value))
+    }
+
+    fn capture(value: &impl Serialize, _: impl FnOnce() -> String) -> Self {
+        serde_json::to_value(value).expect("serializable schema metadata")
+    }
+}
+
+/// Local-only review projection. The same matching and risk rules drive both
+/// projections, including inferred column renames and composite keys.
+#[must_use]
+pub fn review_operations(
+    before: &DatabaseSnapshot,
+    after: &DatabaseSnapshot,
+) -> Vec<SchemaOperation<serde_json::Value>> {
+    compare_objects(before, after)
+}
+
+fn compare_objects<D: Evidence>(
+    before: &DatabaseSnapshot,
+    after: &DatabaseSnapshot,
+) -> Vec<SchemaOperation<D>> {
+    let before_tables = table_map(before);
+    let after_tables = table_map(after);
+    let mut operations = Vec::new();
+
+    for (key, table) in &after_tables {
+        match before_tables.get(key) {
+            None => operations.push(SchemaOperation {
+                operation_type: OperationType::AddTable,
+                object: (*key).clone(),
+                risk: RiskLevel::Low,
+                before: None,
+                after: Some(D::capture(table, || table_summary(table))),
+            }),
+            Some(previous) => diff_table(previous, table, &mut operations),
+        }
+    }
+
+    for (key, table) in &before_tables {
+        if !after_tables.contains_key(key) {
+            operations.push(SchemaOperation {
+                operation_type: OperationType::DropTable,
+                object: (*key).clone(),
+                risk: RiskLevel::High,
+                before: Some(D::capture(table, || table_summary(table))),
+                after: None,
+            });
+        }
+    }
+
+    diff_views(before, after, &mut operations);
+    diff_enums(before, after, &mut operations);
+    diff_programs(before, after, &mut operations);
+    diff_catalog(
+        before,
+        after,
+        |s| &s.sequences,
+        |v| &v.key,
+        [
+            OperationType::AddSequence,
+            OperationType::AlterSequence,
+            OperationType::DropSequence,
+        ],
+        &mut operations,
+    );
+    diff_catalog(
+        before,
+        after,
+        |s| &s.custom_types,
+        |v| &v.key,
+        [
+            OperationType::AddCustomType,
+            OperationType::AlterCustomType,
+            OperationType::DropCustomType,
+        ],
+        &mut operations,
+    );
+    diff_catalog(
+        before,
+        after,
+        |s| &s.extensions,
+        |v| &v.key,
+        [
+            OperationType::AddExtension,
+            OperationType::AlterExtension,
+            OperationType::DropExtension,
+        ],
+        &mut operations,
+    );
+
+    operations.sort_by(|left, right| {
+        left.object.cmp(&right.object).then_with(|| {
+            operation_order(left.operation_type).cmp(&operation_order(right.operation_type))
+        })
+    });
+
+    operations
+}
+
+fn diff_catalog<T: Serialize + Eq, D: Evidence>(
+    before: &DatabaseSnapshot,
+    after: &DatabaseSnapshot,
+    objects: impl Fn(&schema_model::SchemaDefinition) -> &[T],
+    key: impl Fn(&T) -> &ObjectKey,
+    [add, modify, drop]: [OperationType; 3],
+    operations: &mut Vec<SchemaOperation<D>>,
+) {
+    let old: BTreeMap<_, _> = before
+        .schemas
+        .iter()
+        .flat_map(&objects)
+        .map(|item| (key(item), item))
+        .collect();
+    let new: BTreeMap<_, _> = after
+        .schemas
+        .iter()
+        .flat_map(&objects)
+        .map(|item| (key(item), item))
+        .collect();
+    for (name, current) in &new {
+        let previous = old.get(name);
+        if previous == Some(current) {
+            continue;
+        }
+        operations.push(SchemaOperation {
+            operation_type: if previous.is_some() { modify } else { add },
+            object: (*name).clone(),
+            risk: if previous.is_some() {
+                RiskLevel::Medium
+            } else {
+                RiskLevel::Low
+            },
+            before: previous.map(D::json),
+            after: Some(D::json(current)),
+        });
+    }
+    for (name, previous) in old {
+        if !new.contains_key(name) {
+            operations.push(SchemaOperation {
+                operation_type: drop,
+                object: name.clone(),
+                risk: RiskLevel::High,
+                before: Some(D::json(previous)),
+                after: None,
+            });
+        }
     }
 }
 
@@ -199,10 +346,10 @@ fn view_unchanged(old: &ViewDefinition, current: &ViewDefinition) -> bool {
     false
 }
 
-fn diff_programs(
+fn diff_programs<D: Evidence>(
     before: &DatabaseSnapshot,
     after: &DatabaseSnapshot,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     let previous: BTreeMap<_, _> = before
         .schemas
@@ -229,8 +376,8 @@ fn diff_programs(
                 OperationType::AddProgram
             },
             risk: RiskLevel::Medium,
-            before: old.map(|v| serde_json::to_string(v).expect("serializable program")),
-            after: Some(serde_json::to_string(value).expect("serializable program")),
+            before: old.map(D::json),
+            after: Some(D::json(value)),
         });
     }
     for (key, value) in &previous {
@@ -239,7 +386,7 @@ fn diff_programs(
                 object: key.clone(),
                 operation_type: OperationType::DropProgram,
                 risk: RiskLevel::High,
-                before: Some(serde_json::to_string(value).expect("serializable program")),
+                before: Some(D::json(value)),
                 after: None,
             });
         }
@@ -267,21 +414,17 @@ fn diff_programs(
                 object: key.clone(),
                 operation_type: OperationType::AlterDependencies,
                 risk: RiskLevel::Informational,
-                before: old
-                    .get(key)
-                    .map(|v| serde_json::to_string(v).expect("serializable dependencies")),
-                after: new
-                    .get(key)
-                    .map(|v| serde_json::to_string(v).expect("serializable dependencies")),
+                before: old.get(key).map(D::json),
+                after: new.get(key).map(D::json),
             });
         }
     }
 }
 
-fn diff_views(
+fn diff_views<D: Evidence>(
     before: &DatabaseSnapshot,
     after: &DatabaseSnapshot,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     let before_views = view_map(before);
     let after_views = view_map(after);
@@ -292,15 +435,15 @@ fn diff_views(
                 object: (*key).clone(),
                 risk: RiskLevel::Low,
                 before: None,
-                after: Some(view_summary(current)),
+                after: Some(D::capture(current, || view_summary(current))),
             }),
             Some(previous) if !view_unchanged(previous, current) => {
                 operations.push(SchemaOperation {
                     operation_type: OperationType::AlterView,
                     object: (*key).clone(),
                     risk: RiskLevel::Medium,
-                    before: Some(view_summary(previous)),
-                    after: Some(view_summary(current)),
+                    before: Some(D::capture(previous, || view_summary(previous))),
+                    after: Some(D::capture(current, || view_summary(current))),
                 });
             }
             Some(_) => {}
@@ -312,17 +455,17 @@ fn diff_views(
                 operation_type: OperationType::DropView,
                 object: (*key).clone(),
                 risk: RiskLevel::Medium,
-                before: Some(view_summary(previous)),
+                before: Some(D::capture(previous, || view_summary(previous))),
                 after: None,
             });
         }
     }
 }
 
-fn diff_enums(
+fn diff_enums<D: Evidence>(
     before: &DatabaseSnapshot,
     after: &DatabaseSnapshot,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     let before_enums = enum_map(before);
     let after_enums = enum_map(after);
@@ -333,7 +476,7 @@ fn diff_enums(
                 object: (*key).clone(),
                 risk: RiskLevel::Low,
                 before: None,
-                after: Some(enum_summary(current)),
+                after: Some(D::capture(current, || enum_summary(current))),
             }),
             Some(previous) if *previous != *current => operations.push(SchemaOperation {
                 operation_type: OperationType::AlterEnum,
@@ -347,8 +490,8 @@ fn diff_enums(
                 } else {
                     RiskLevel::High
                 },
-                before: Some(enum_summary(previous)),
-                after: Some(enum_summary(current)),
+                before: Some(D::capture(previous, || enum_summary(previous))),
+                after: Some(D::capture(current, || enum_summary(current))),
             }),
             Some(_) => {}
         }
@@ -359,25 +502,25 @@ fn diff_enums(
                 operation_type: OperationType::DropEnum,
                 object: (*key).clone(),
                 risk: RiskLevel::High,
-                before: Some(enum_summary(previous)),
+                before: Some(D::capture(previous, || enum_summary(previous))),
                 after: None,
             });
         }
     }
 }
 
-fn diff_table(
+fn diff_table<D: Evidence>(
     before: &TableDefinition,
     after: &TableDefinition,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     if sqlite_structure_changed(before, after) {
         operations.push(SchemaOperation {
             operation_type: OperationType::AlterTable,
             object: after.key.clone(),
             risk: RiskLevel::Medium,
-            before: sqlite_table_summary(before),
-            after: sqlite_table_summary(after),
+            before: sqlite_table_summary(before).as_ref().map(D::json),
+            after: sqlite_table_summary(after).as_ref().map(D::json),
         });
     }
     if before
@@ -439,7 +582,7 @@ fn sqlite_structure_changed(before: &TableDefinition, after: &TableDefinition) -
     }
 }
 
-fn sqlite_table_summary(table: &TableDefinition) -> Option<String> {
+fn sqlite_table_summary(table: &TableDefinition) -> Option<serde_json::Value> {
     table.sqlite.as_ref().map(|metadata| {
         // Coverage diagnostics are not structural evidence. Include the compared
         // properties so an option change never produces identical Before/After text.
@@ -451,7 +594,6 @@ fn sqlite_table_summary(table: &TableDefinition) -> Option<String> {
             "columns": (!metadata.columns_unavailable).then_some(&metadata.columns),
             "indexTerms": (!metadata.columns_unavailable).then_some(&metadata.index_terms),
         })
-        .to_string()
     })
 }
 
@@ -482,10 +624,10 @@ fn enum_map(snapshot: &DatabaseSnapshot) -> BTreeMap<&ObjectKey, &EnumDefinition
         .collect()
 }
 
-fn diff_columns(
+fn diff_columns<D: Evidence>(
     before: &TableDefinition,
     after: &TableDefinition,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     let before_columns: BTreeMap<&str, &ColumnDefinition> = before
         .columns
@@ -505,8 +647,8 @@ fn diff_columns(
                 operation_type: OperationType::AlterColumn,
                 object,
                 risk: altered_column_risk(previous, column),
-                before: Some(column_summary(previous)),
-                after: Some(column_summary(column)),
+                before: Some(D::capture(previous, || column_summary(previous))),
+                after: Some(D::capture(column, || column_summary(column))),
             }),
             Some(_) | None => {}
         }
@@ -545,8 +687,12 @@ fn diff_columns(
             operation_type: OperationType::RenameColumn,
             object: before.key.child(ObjectKind::Column, *old_name),
             risk: RiskLevel::High,
-            before: Some(format!("{old_name}: {}", column_summary(old_column))),
-            after: Some(format!("{new_name}: {}", column_summary(new_column))),
+            before: Some(D::capture(old_column, || {
+                format!("{old_name}: {}", column_summary(old_column))
+            })),
+            after: Some(D::capture(new_column, || {
+                format!("{new_name}: {}", column_summary(new_column))
+            })),
         });
     }
 
@@ -561,7 +707,7 @@ fn diff_columns(
                     RiskLevel::Medium
                 },
                 before: None,
-                after: Some(column_summary(column)),
+                after: Some(D::capture(column, || column_summary(column))),
             });
         }
     }
@@ -574,7 +720,7 @@ fn diff_columns(
                 operation_type: OperationType::DropColumn,
                 object: before.key.child(ObjectKind::Column, *name),
                 risk: RiskLevel::High,
-                before: Some(column_summary(column)),
+                before: Some(D::capture(column, || column_summary(column))),
                 after: None,
             });
         }
@@ -602,10 +748,10 @@ fn altered_column_risk(before: &ColumnDefinition, after: &ColumnDefinition) -> R
     }
 }
 
-fn diff_primary_key(
+fn diff_primary_key<D: Evidence>(
     before: &TableDefinition,
     after: &TableDefinition,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     if before.primary_key == after.primary_key {
         return;
@@ -615,8 +761,12 @@ fn diff_primary_key(
             operation_type: OperationType::DropPrimaryKey,
             object: before.key.child(ObjectKind::PrimaryKey, &primary_key.name),
             risk: RiskLevel::High,
-            before: Some(primary_key.summary()),
-            after: None,
+            before: Some(D::capture(primary_key, || primary_key.summary())),
+            after: after
+                .primary_key
+                .as_ref()
+                .filter(|next| next.name == primary_key.name)
+                .and_then(D::replacement_side),
         });
     }
     if let Some(primary_key) = &after.primary_key {
@@ -624,8 +774,12 @@ fn diff_primary_key(
             operation_type: OperationType::AddPrimaryKey,
             object: after.key.child(ObjectKind::PrimaryKey, &primary_key.name),
             risk: RiskLevel::Medium,
-            before: None,
-            after: Some(primary_key.summary()),
+            before: before
+                .primary_key
+                .as_ref()
+                .filter(|old| old.name == primary_key.name)
+                .and_then(D::replacement_side),
+            after: Some(D::capture(primary_key, || primary_key.summary())),
         });
     }
 }
@@ -684,7 +838,7 @@ impl NamedSchemaObject for ConstraintDefinition {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn diff_named_objects<T: NamedSchemaObject + Eq>(
+fn diff_named_objects<T: NamedSchemaObject + Eq + Serialize, D: Evidence>(
     table_key: &ObjectKey,
     object_kind: ObjectKind,
     before: &[T],
@@ -692,7 +846,7 @@ fn diff_named_objects<T: NamedSchemaObject + Eq>(
     add_operation: OperationType,
     drop_operation: OperationType,
     drop_risk: RiskLevel,
-    operations: &mut Vec<SchemaOperation>,
+    operations: &mut Vec<SchemaOperation<D>>,
 ) {
     let before_objects: BTreeMap<&str, &T> =
         before.iter().map(|item| (item.name(), item)).collect();
@@ -704,7 +858,7 @@ fn diff_named_objects<T: NamedSchemaObject + Eq>(
                 operation_type: drop_operation,
                 object: table_key.child(object_kind, *name),
                 risk: drop_risk,
-                before: Some(previous.summary()),
+                before: Some(D::capture(previous, || previous.summary())),
                 after: None,
             }),
             Some(current) if *previous != *current => {
@@ -712,15 +866,21 @@ fn diff_named_objects<T: NamedSchemaObject + Eq>(
                     operation_type: drop_operation,
                     object: table_key.child(object_kind, *name),
                     risk: drop_risk,
-                    before: Some(previous.summary()),
-                    after: None,
+                    before: Some(D::capture(previous, || previous.summary())),
+                    after: D::replacement_side(current),
                 });
                 operations.push(SchemaOperation {
                     operation_type: add_operation,
                     object: table_key.child(object_kind, *name),
-                    risk: RiskLevel::Low,
-                    before: None,
-                    after: Some(current.summary()),
+                    // A replacement must not allow the new FK target or cascade
+                    // rule to bypass individual review via the batch action.
+                    risk: if object_kind == ObjectKind::ForeignKey {
+                        RiskLevel::High
+                    } else {
+                        RiskLevel::Low
+                    },
+                    before: D::replacement_side(previous),
+                    after: Some(D::capture(current, || current.summary())),
                 });
             }
             Some(_) => {}
@@ -734,7 +894,7 @@ fn diff_named_objects<T: NamedSchemaObject + Eq>(
                 object: table_key.child(object_kind, *name),
                 risk: RiskLevel::Low,
                 before: None,
-                after: Some(current.summary()),
+                after: Some(D::capture(current, || current.summary())),
             });
         }
     }
@@ -799,6 +959,15 @@ const fn operation_order(operation: OperationType) -> u8 {
         OperationType::AlterProgram => 22,
         OperationType::AlterDependencies => 23,
         OperationType::AlterTable => 24,
+        OperationType::AddSequence => 25,
+        OperationType::DropSequence => 26,
+        OperationType::AlterSequence => 27,
+        OperationType::AddCustomType => 28,
+        OperationType::DropCustomType => 29,
+        OperationType::AlterCustomType => 30,
+        OperationType::AddExtension => 31,
+        OperationType::DropExtension => 32,
+        OperationType::AlterExtension => 33,
     }
 }
 
@@ -845,6 +1014,108 @@ mod tests {
             identity: None,
             generated: false,
             comment: None,
+        }
+    }
+
+    #[test]
+    fn postgres_catalog_changes_are_not_reported_as_empty() {
+        use schema_model::{CustomTypeDefinition, ExtensionDefinition, SequenceDefinition};
+        let empty = snapshot_with_table(TableDefinition::empty("public", "orders"));
+        let mut initial = empty.clone();
+        let schema = &mut initial.schemas[0];
+        schema.sequences.push(SequenceDefinition {
+            key: ObjectKey::new(ObjectKind::Sequence, "public", "order_ids"),
+            data_type: "bigint".into(),
+            start_value: 1,
+            min_value: 1,
+            max_value: i64::MAX,
+            increment_by: 1,
+            cycle: false,
+            cache_size: 1,
+            owned_by: None,
+            owner: None,
+            comment: None,
+        });
+        schema.custom_types.push(CustomTypeDefinition {
+            key: ObjectKey::new(ObjectKind::CustomType, "public", "price"),
+            type_kind: "domain".into(),
+            definition: Some("CHECK (value > 0)".into()),
+            owner: None,
+            comment: None,
+        });
+        schema.extensions.push(ExtensionDefinition {
+            key: ObjectKey::new(ObjectKind::Extension, "public", "inventory"),
+            version: "1".into(),
+            relocatable: false,
+            installed_schema: Some("public".into()),
+            comment: None,
+        });
+        let mut updated = initial.clone();
+        updated.schemas[0].sequences[0].increment_by = 2;
+        updated.schemas[0].custom_types[0].definition = Some("CHECK (value > 100)".into());
+        updated.schemas[0].extensions[0].version = "2".into();
+
+        for (old, new, verb) in [
+            (&empty, &initial, "add"),
+            (&initial, &updated, "alter"),
+            (&updated, &empty, "drop"),
+        ] {
+            let changes = diff_snapshots(old, new);
+            assert_eq!(changes.operations.len(), 3);
+            for (op, kind) in changes
+                .operations
+                .iter()
+                .zip(["Sequence", "CustomType", "Extension"])
+            {
+                assert_eq!(
+                    serde_json::to_value(op.operation_type).unwrap(),
+                    format!("{verb}{kind}")
+                );
+                assert_ne!(op.before, op.after);
+                if verb == "drop" {
+                    assert_eq!(op.risk, RiskLevel::High);
+                }
+            }
+        }
+        assert!(diff_snapshots(&updated, &updated).operations.is_empty());
+    }
+
+    #[test]
+    fn foreign_key_replacement_preserves_both_sides_in_local_review_only() {
+        use schema_model::{MatchType, ReferentialAction};
+        let mut table = TableDefinition::empty("public", "orders");
+        let no_fk = snapshot_with_table(table.clone());
+        table.foreign_keys.push(ForeignKeyDefinition {
+            name: "orders_owner".into(),
+            columns: vec!["tenant".into(), "owner_id".into()],
+            referenced_schema: "public".into(),
+            referenced_table: "users".into(),
+            referenced_columns: vec!["tenant".into(), "id".into()],
+            on_update: ReferentialAction::NoAction,
+            on_delete: ReferentialAction::Restrict,
+            match_type: MatchType::Simple,
+            deferrable: false,
+            initially_deferred: false,
+        });
+        let before = snapshot_with_table(table.clone());
+        let added = review_operations(&no_fk, &before);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].operation_type, OperationType::AddForeignKey);
+        assert_eq!(added[0].risk, RiskLevel::Low);
+        table.foreign_keys[0].on_delete = ReferentialAction::Cascade;
+        let after = snapshot_with_table(table);
+        let review = review_operations(&before, &after);
+        assert_eq!(review.len(), 2);
+        for op in &review {
+            assert_eq!(op.risk, RiskLevel::High);
+            assert_eq!(op.before.as_ref().unwrap()["onDelete"], "restrict");
+            assert_eq!(op.after.as_ref().unwrap()["onDelete"], "cascade");
+        }
+        let summary = diff_snapshots(&before, &after);
+        for (op, detail) in summary.operations.iter().zip(&review) {
+            assert_eq!(op.operation_type, detail.operation_type);
+            assert_eq!(op.risk, detail.risk);
+            assert_ne!(op.before.is_some(), op.after.is_some());
         }
     }
 

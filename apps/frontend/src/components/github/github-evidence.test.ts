@@ -11,6 +11,7 @@ import {
   defaultSelectedCommentIds,
   defaultSelectedCommentKeys,
   suggestTaskBranchName,
+  taskModelEvidence,
 } from "./github-evidence";
 import { githubExternalKey, parseGitHubUrl } from "./github-url";
 
@@ -282,6 +283,28 @@ describe("buildTaskBriefPrompt", () => {
 });
 
 describe("buildModelMigrationEvidenceMarkdown", () => {
+  it("never represents unavailable or single-snapshot evidence as zero risk", () => {
+    const unknown = buildModelMigrationEvidenceMarkdown({ dialect: "PostgreSQL", changeSet: null });
+    expect(unknown).not.toContain("0 schema change(s)");
+    expect(unknown).not.toContain("0 high-risk");
+    expect(unknown).toContain("comparison unavailable");
+  });
+
+  it("rejects self-comparison, missing risk data and contradictory risk counts", () => {
+    const changeSet: SchemaChangeSet = {
+      id: "same", beforeSnapshotId: "a", afterSnapshotId: "a", createdAt: "2026-12-06T00:00:00Z",
+      operations: [], riskSummary: { high: 0, medium: 0, low: 0, informational: 0 },
+    };
+    const render = () => buildModelMigrationEvidenceMarkdown({ dialect: "PostgreSQL", changeSet });
+    expect(render).toThrow();
+    changeSet.afterSnapshotId = "b";
+    changeSet.riskSummary.high = 1;
+    expect(render).toThrow();
+    changeSet.riskSummary.high = 0;
+    expect(render()).toContain("0 schema change(s)");
+    expect(render()).toContain("captured metadata only");
+  });
+
   it("renders collapsible details, schema risks, preflight warnings, and verification checkboxes", () => {
     const changeSet: SchemaChangeSet = {
       id: "cs_1",
@@ -368,6 +391,24 @@ describe("buildModelMigrationEvidenceMarkdown", () => {
 });
 
 describe("composeDraftPrBody", () => {
+  it("omits stale and unanchored migration counts but keeps independent preflight", () => {
+    const legacy = { modelMigrationMarkdown: "0 high-risk", modelPreflightMarkdown: "Preflight only" };
+    const comparison = {
+      origin: { kind: "history" as const }, taskBinding: "bound", checkoutStamp: "stamp",
+      sourceId: "source", beforeId: "a", afterId: "b", beforeFingerprint: "fa", afterFingerprint: "fb",
+      headCommit: "head", diffFingerprint: "diff",
+    };
+    const linked = { ...legacy, schemaComparison: comparison };
+    expect(taskModelEvidence(legacy, "verified")).toBe("Preflight only");
+    expect(taskModelEvidence({ ...linked, schemaComparison: { ...comparison, origin: undefined } }, "verified"))
+      .toBe("Preflight only");
+    expect(taskModelEvidence(linked, "unverified")).toBe("Preflight only");
+    expect(taskModelEvidence(linked, "verified")).toContain("0 high-risk");
+    expect(taskModelEvidence({ ...linked, schemaComparison: { ...comparison, selectionChanged: true } }, "verified"))
+      .toBe("Preflight only");
+    expect(taskModelEvidence(legacy)).toContain("Unverified historical attachment");
+  });
+
   it("preserves repository PR template and formats Fixes #N vs Related to #N", () => {
     const issueRef = {
       kind: "issue" as const,

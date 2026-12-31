@@ -1,6 +1,7 @@
 //! Device-local change review. A decision never substitutes for knowledge validation.
 use crate::{LocalSnapshotStore, SnapshotStoreError, deserialize_payloads, knowledge};
 use chrono::Utc;
+use schema_diff::{OperationType, RiskLevel, RiskSummary, SchemaOperation};
 use schema_model::{DatabaseSnapshot, LogicalRelationshipStatus, ObjectKey};
 use semantic_model::{
     DomainGroup, SavedView,
@@ -13,7 +14,11 @@ use serde_json::{Value, json};
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
+mod cache;
+pub(super) use cache::{ReviewCache, initialize_connection};
 pub mod ontology;
+#[cfg(test)]
+mod performance;
 
 type Result<T> = std::result::Result<T, SnapshotStoreError>;
 fn conflict(message: &str) -> SnapshotStoreError {
@@ -28,6 +33,10 @@ pub struct ReviewItem {
     pub title: String,
     pub object: Option<ObjectKey>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_type: Option<OperationType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskLevel>,
     pub before: Value,
     pub after: Value,
     pub evidence: String,
@@ -51,6 +60,16 @@ pub struct ReviewEvent {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CompletedComparison {
+    pub before_snapshot_id: Uuid,
+    pub after_snapshot_id: Uuid,
+    pub before_at: String,
+    pub after_at: String,
+    pub structure_risk_summary: RiskSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewWorkspace {
     pub source_id: Uuid,
     pub round_id: Option<Uuid>,
@@ -61,6 +80,7 @@ pub struct ReviewWorkspace {
     pub revision: String,
     pub initialized: bool,
     pub completed: bool,
+    pub completed_comparison: Option<CompletedComparison>,
     pub identity_changed: bool,
     pub items: Vec<ReviewItem>,
     pub events: Vec<ReviewEvent>,
@@ -84,28 +104,51 @@ pub struct ReviewRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewQuery {
     pub view: Option<String>,
+    pub risk: Option<RiskLevel>,
+    pub status: Option<String>,
     pub search: Option<String>,
     pub item_key: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewPage {
     #[serde(flatten)]
     pub workspace: ReviewWorkspace,
+    pub blocked_coverage: bool,
     pub pending_count: usize,
     pub impact_count: usize,
     pub structure_count: usize,
+    pub structure_risk_summary: RiskSummary,
+    pub pending_structure_risk_summary: RiskSummary,
     pub total: usize,
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewSummary {
     pub target: Uuid,
     pub pending_count: usize,
+}
+
+fn blocked_coverage(items: &[ReviewItem]) -> bool {
+    items.iter().any(|i| i.kind == "coverage")
+}
+
+fn structure_risks(items: &[ReviewItem]) -> (RiskSummary, RiskSummary) {
+    let mut all = RiskSummary::default();
+    let mut pending = RiskSummary::default();
+    for item in items {
+        if let Some(risk) = item.risk {
+            all.record(risk);
+            if item.status != "resolved" {
+                pending.record(risk);
+            }
+        }
+    }
+    (all, pending)
 }
 
 fn pending_items(items: &[ReviewItem]) -> usize {
@@ -122,11 +165,43 @@ struct ReviewCursor {
     offset: usize,
 }
 impl ReviewQuery {
+    fn matches_item(
+        &self,
+        structure: bool,
+        risk: Option<RiskLevel>,
+        status: &str,
+        key: &str,
+    ) -> bool {
+        structure == (self.view.as_deref() == Some("structure"))
+            && self.risk.is_none_or(|r| risk == Some(r))
+            && match self.status.as_deref() {
+                Some("pending") => status != "resolved",
+                Some("deferred") => status == "deferred",
+                _ => true,
+            }
+            && self.item_key.as_ref().is_none_or(|k| key == k)
+    }
+
+    fn filter_items(&self, items: &mut Vec<ReviewItem>, search: &str) {
+        items.retain(|i| {
+            self.matches_item(i.kind == "structure", i.risk, &i.status, &i.key)
+                && format!("{} {}", i.title, i.kind)
+                    .to_lowercase()
+                    .contains(search)
+        });
+        items.sort_by(review_order);
+    }
+
     /// # Errors
     /// Rejects unsupported views and oversized search/page input before any write.
     pub fn validate(&self) -> Result<()> {
         let view = self.view.as_deref().unwrap_or("impact");
         if !matches!(view, "impact" | "structure" | "events")
+            || (view != "structure" && self.risk.is_some())
+            || self
+                .status
+                .as_deref()
+                .is_some_and(|status| view == "events" || !matches!(status, "pending" | "deferred"))
             || self.limit.is_some_and(|n| n == 0 || n > 100)
             || self
                 .search
@@ -145,36 +220,117 @@ impl ReviewQuery {
         Ok(())
     }
 }
+fn review_order(a: &ReviewItem, b: &ReviewItem) -> std::cmp::Ordering {
+    (a.status == "resolved")
+        .cmp(&(b.status == "resolved"))
+        .then_with(|| b.risk.cmp(&a.risk))
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
+struct PageWindow {
+    search: String,
+    offset: usize,
+    limit: usize,
+    filter: String,
+}
+
+impl PageWindow {
+    fn new(workspace: &ReviewWorkspace, query: &ReviewQuery) -> Result<Self> {
+        query.validate()?;
+        let view = query.view.as_deref().unwrap_or("impact");
+        let search = query.search.as_deref().unwrap_or("").trim().to_lowercase();
+        let limit = query.limit.unwrap_or(50);
+        let filter = digest(&(
+            view,
+            &search,
+            limit,
+            &query.item_key,
+            query.risk,
+            &query.status,
+        ));
+        let offset = if let Some(raw) = &query.cursor {
+            let cursor: ReviewCursor =
+                serde_json::from_str(raw).map_err(|_| conflict("Invalid review cursor."))?;
+            if cursor.source != workspace.source_id
+                || cursor.revision != workspace.revision
+                || cursor.filter != filter
+            {
+                return Err(conflict("Review page expired. Return to the first page."));
+            }
+            cursor.offset
+        } else {
+            0
+        };
+        Ok(Self {
+            search,
+            offset,
+            limit,
+            filter,
+        })
+    }
+    fn finish(self, mut page: ReviewPage, total: usize) -> Result<ReviewPage> {
+        let Self {
+            offset,
+            limit,
+            filter,
+            ..
+        } = self;
+        let workspace = &page.workspace;
+        if offset > total {
+            return Err(conflict("Invalid review page offset."));
+        }
+        let next_cursor = if offset.saturating_add(limit) < total {
+            Some(serde_json::to_string(&ReviewCursor {
+                source: workspace.source_id,
+                revision: workspace.revision.clone(),
+                filter,
+                offset: offset + limit,
+            })?)
+        } else {
+            None
+        };
+        page.total = total;
+        page.next_cursor = next_cursor;
+        Ok(page)
+    }
+}
+
+impl ReviewPage {
+    fn full(workspace: ReviewWorkspace) -> Self {
+        let blocked_coverage = blocked_coverage(&workspace.items);
+        let pending_count = pending_items(&workspace.items);
+        let (structure_risk_summary, pending_structure_risk_summary) =
+            structure_risks(&workspace.items);
+        let structure_count = workspace
+            .items
+            .iter()
+            .filter(|i| i.kind == "structure")
+            .count();
+        let impact_count = workspace.items.len() - structure_count;
+        Self {
+            workspace,
+            blocked_coverage,
+            pending_count,
+            impact_count,
+            structure_count,
+            structure_risk_summary,
+            pending_structure_risk_summary,
+            total: 0,
+            next_cursor: None,
+        }
+    }
+}
+
 /// Bounds the response before serialization; completion always uses the full projection.
 /// # Errors
 /// Rejects a cursor from a different source, filter, page size or evidence revision.
-pub fn page_workspace(mut workspace: ReviewWorkspace, query: &ReviewQuery) -> Result<ReviewPage> {
-    query.validate()?;
-    let view = query.view.as_deref().unwrap_or("impact");
-    let search = query.search.as_deref().unwrap_or("").trim().to_lowercase();
-    let limit = query.limit.unwrap_or(50);
-    let filter = digest(&(view, &search, limit, &query.item_key));
-    let offset = if let Some(raw) = &query.cursor {
-        let cursor: ReviewCursor =
-            serde_json::from_str(raw).map_err(|_| conflict("Invalid review cursor."))?;
-        if cursor.source != workspace.source_id
-            || cursor.revision != workspace.revision
-            || cursor.filter != filter
-        {
-            return Err(conflict("Review page expired. Return to the first page."));
-        }
-        cursor.offset
-    } else {
-        0
-    };
-    let pending_count = pending_items(&workspace.items);
-    let structure_count = workspace
-        .items
-        .iter()
-        .filter(|i| i.kind == "structure")
-        .count();
-    let impact_count = workspace.items.len() - structure_count;
-    let total = if view == "events" {
+pub fn page_workspace(workspace: ReviewWorkspace, query: &ReviewQuery) -> Result<ReviewPage> {
+    let window = PageWindow::new(&workspace, query)?;
+    let mut page = ReviewPage::full(workspace);
+    let workspace = &mut page.workspace;
+    let search = window.search.as_str();
+    let total = if query.view.as_deref() == Some("events") {
         workspace.items.clear();
         workspace.events.reverse();
         workspace.events.retain(|e| {
@@ -185,63 +341,28 @@ pub fn page_workspace(mut workspace: ReviewWorkspace, query: &ReviewQuery) -> Re
                 e.text
             )
             .to_lowercase()
-            .contains(&search)
+            .contains(search)
                 || e.items
                     .iter()
-                    .any(|item| item.title.to_lowercase().contains(&search))
+                    .any(|item| item.title.to_lowercase().contains(search))
         });
         workspace.events.len()
     } else {
         workspace.events.clear();
-        workspace.items.retain(|i| {
-            (i.kind == "structure") == (view == "structure")
-                && query.item_key.as_ref().is_none_or(|key| i.key == *key)
-                && format!("{} {}", i.title, i.kind)
-                    .to_lowercase()
-                    .contains(&search)
-        });
-        workspace.items.sort_by(|a, b| {
-            (a.status == "resolved", &a.title, &a.key).cmp(&(
-                b.status == "resolved",
-                &b.title,
-                &b.key,
-            ))
-        });
+        query.filter_items(&mut workspace.items, search);
         workspace.items.len()
     };
-    if offset > total {
-        return Err(conflict("Invalid review page offset."));
-    }
-    let next_cursor = if offset.saturating_add(limit) < total {
-        Some(serde_json::to_string(&ReviewCursor {
-            source: workspace.source_id,
-            revision: workspace.revision.clone(),
-            filter,
-            offset: offset + limit,
-        })?)
-    } else {
-        None
-    };
-    workspace.items = workspace
-        .items
+    workspace.items = std::mem::take(&mut workspace.items)
         .into_iter()
-        .skip(offset)
-        .take(limit)
+        .skip(window.offset)
+        .take(window.limit)
         .collect();
-    workspace.events = workspace
-        .events
+    workspace.events = std::mem::take(&mut workspace.events)
         .into_iter()
-        .skip(offset)
-        .take(limit)
+        .skip(window.offset)
+        .take(window.limit)
         .collect();
-    Ok(ReviewPage {
-        workspace,
-        pending_count,
-        impact_count,
-        structure_count,
-        total,
-        next_cursor,
-    })
+    window.finish(page, total)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +371,8 @@ struct Baseline {
     identity: String,
     round: Uuid,
     completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_comparison: Option<CompletedComparison>,
 }
 
 impl LocalSnapshotStore {
@@ -290,17 +413,7 @@ impl LocalSnapshotStore {
     /// # Errors
     /// Returns storage errors or an unavailable current snapshot.
     pub async fn change_review_summary(&self, source: Uuid) -> Result<ReviewSummary> {
-        let mut tx = self.pool.begin().await?;
-        let current = project_workspace(&mut tx, source, false).await?;
-        tx.commit().await?;
-        Ok(ReviewSummary {
-            target: current.target,
-            pending_count: if current.initialized {
-                pending_items(&current.items)
-            } else {
-                0
-            },
-        })
+        self.read_review_summary(source).await
     }
     /// Applies a guarded local decision and its audit event in one transaction.
     /// # Errors
@@ -367,24 +480,10 @@ impl LocalSnapshotStore {
             item.clone_from(&event.item);
         }
         if request.action == "start" || request.action == "restart" {
-            let receipt: Option<String> = sqlx::query_scalar(
-                "SELECT payload_json FROM change_review_receipts WHERE source_id=?",
-            )
-            .bind(request.source_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?;
-            let identity = knowledge::identity_in(&mut tx, request.source_id).await?;
-            if let Some(raw) = receipt {
-                let receipt: Value = serde_json::from_str(&raw)?;
-                if receipt["status"] != "success"
-                    || receipt["identity"]
-                        .as_str()
-                        .is_some_and(|captured| captured != identity)
-                {
-                    return Err(conflict(
-                        "Refresh the database successfully for the current connection before establishing a comparison starting point.",
-                    ));
-                }
+            if current.coverage != "observedMetadataOnly" {
+                return Err(conflict(
+                    "Refresh the database successfully for the current connection before establishing a comparison starting point.",
+                ));
             }
             if request.action == "start" && baseline.is_some() {
                 return Err(conflict("A comparison baseline already exists."));
@@ -400,9 +499,11 @@ impl LocalSnapshotStore {
             }
             baseline = Some(Baseline {
                 snapshot: snapshot.id,
-                identity: knowledge::identity_in(&mut tx, request.source_id).await?,
+                identity: crate::ontology::connection_identity_in(&mut tx, request.source_id)
+                    .await?,
                 round: Uuid::new_v4(),
                 completed: false,
+                completed_comparison: None,
             });
         } else {
             if baseline.is_none() || current.identity_changed {
@@ -424,6 +525,9 @@ impl LocalSnapshotStore {
                 for key in &request.item_keys {
                     let i = current.items.iter().find(|i| &i.key == key && i.kind == "structure" && i.status != "resolved" && i.actions.iter().any(|a| a == "seen"))
                         .ok_or_else(|| conflict("Batch review only accepts unresolved structure changes from this revision."))?;
+                    if i.risk == Some(RiskLevel::High) {
+                        return Err(conflict("Review high-risk changes individually."));
+                    }
                     batch.push(i.clone());
                 }
             } else if request.action == "restore" {
@@ -475,13 +579,27 @@ impl LocalSnapshotStore {
                 let base = baseline
                     .as_mut()
                     .ok_or_else(|| conflict("Missing baseline."))?;
+                // The working baseline advances, but an export must still compare the
+                // actual pair just reviewed, never the new baseline with itself.
+                base.completed_comparison = current
+                    .baseline_at
+                    .filter(|_| base.snapshot != snapshot.id && !blocked_coverage(&current.items))
+                    .map(|before_at| CompletedComparison {
+                        before_snapshot_id: base.snapshot,
+                        after_snapshot_id: snapshot.id,
+                        before_at,
+                        after_at: current.target_at,
+                        structure_risk_summary: structure_risks(&current.items).0,
+                    });
                 base.snapshot = snapshot.id;
                 base.completed = true;
             } else {
                 let item = item
                     .as_mut()
                     .ok_or_else(|| conflict("This review item is no longer available."))?;
-                if !item.actions.contains(&request.action) {
+                // Identical retries returned above. A new operation cannot reopen
+                // a decision on the same evidence or append another audit entry.
+                if item.status == "resolved" || !item.actions.contains(&request.action) {
                     return Err(conflict(
                         "This action is not available for the current evidence.",
                     ));
@@ -733,6 +851,8 @@ fn item(
         title,
         object,
         reason: reason.into(),
+        operation_type: None,
+        risk: None,
         before,
         after,
         evidence,
@@ -740,6 +860,30 @@ fn item(
         note: String::new(),
         actions: actions.iter().map(|s| (*s).into()).collect(),
     }
+}
+
+fn structure_item(operation: SchemaOperation<Value>) -> Result<ReviewItem> {
+    // Version the evidence to keep old summary-only decisions in history without
+    // applying them to a new, potentially different definition.
+    let evidence = digest(&("structure:v2", &operation));
+    Ok(ReviewItem {
+        key: format!("structure:v2:{evidence}"),
+        evidence,
+        kind: "structure".into(),
+        title: format!("{}.{}", operation.object.schema, operation.object.name),
+        object: Some(operation.object),
+        operation_type: Some(operation.operation_type),
+        risk: Some(operation.risk),
+        reason: serde_json::to_value(operation.operation_type)?
+            .as_str()
+            .unwrap_or("changed")
+            .into(),
+        before: operation.before.unwrap_or(Value::Null),
+        after: operation.after.unwrap_or(Value::Null),
+        status: "open".into(),
+        note: String::new(),
+        actions: vec!["seen".into(), "defer".into()],
+    })
 }
 
 async fn workspace(tx: &mut Transaction<'_, Sqlite>, source: Uuid) -> Result<ReviewWorkspace> {
@@ -755,7 +899,10 @@ async fn project_workspace(
     let target = knowledge::snapshot_in(tx, source)
         .await?
         .ok_or_else(|| conflict("Capture a schema first."))?;
-    let identity = knowledge::identity_in(tx, source).await?;
+    // A tunnel can route the same localhost/database/user tuple to a different
+    // server. Direct connections retain the original baseline identity.
+    let profile = knowledge::profile_in(tx, source).await?;
+    let identity = crate::ontology::connection_identity(profile.as_ref());
     let mut base = baseline_in(tx, source).await?;
     let before = if let Some(b) = &base {
         let raw: Option<String> = sqlx::query_scalar(
@@ -798,17 +945,32 @@ async fn project_workspace(
             .fetch_optional(&mut **tx)
             .await?;
     let mut items = ontology::project(tx, &target).await?;
-    if receipt
+    let receipt_details = receipt
         .as_deref()
-        .and_then(|r| serde_json::from_str::<Value>(r).ok())
-        .is_some_and(|r| r["status"] == "failed")
-    {
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    let direct = semantic_model::knowledge::source_identity(profile.as_ref());
+    let valid_receipt = receipt_details.as_ref().is_some_and(|r| {
+        r["status"] == "success"
+            && r["snapshotId"].as_str() == Some(target.id.to_string().as_str())
+            && r["identity"].as_str() == Some(direct.as_str())
+            && r["ontologyIdentity"].as_str().unwrap_or(&direct) == identity
+            && r["coverage"] == "observedMetadataOnly"
+    });
+    let coverage = if valid_receipt {
+        "observedMetadataOnly"
+    } else if receipt.is_none() {
+        "legacyCoverageUnknown"
+    } else {
+        "captureFailed"
+    };
+    if !valid_receipt {
         items.push(item(
             "coverage",
-            "captureFailed".into(),
+            coverage.into(),
             "Capture".into(),
             None,
-            "captureFailed",
+            coverage,
             Value::Null,
             Value::Null,
             &["defer"],
@@ -816,21 +978,8 @@ async fn project_workspace(
     }
 
     if let Some(old) = &before {
-        let diff = schema_diff::diff_snapshots(old, &target);
-        for operation in diff.operations {
-            let key = format!("structure:{}", digest(&operation));
-            items.push(item(
-                "structure",
-                key,
-                format!("{}.{}", operation.object.schema, operation.object.name),
-                Some(operation.object.clone()),
-                serde_json::to_value(operation.operation_type)?
-                    .as_str()
-                    .unwrap_or("changed"),
-                json!(operation.before),
-                json!(operation.after),
-                &["seen", "defer"],
-            ));
+        for operation in schema_diff::review_operations(old, &target) {
+            items.push(structure_item(operation)?);
         }
         let old_schemas: std::collections::BTreeSet<_> =
             old.schemas.iter().map(|s| &s.name).collect();
@@ -1055,9 +1204,45 @@ async fn project_workspace(
                 .await?;
         }
     }
+    let identity_changed = base.as_ref().is_some_and(|b| b.identity != identity);
+    let blocked_coverage = blocked_coverage(&items);
+    let completed_comparison = if let Some(pair) = base
+        .as_ref()
+        .filter(|b| b.completed && !identity_changed && !blocked_coverage)
+        .and_then(|b| b.completed_comparison.as_ref())
+        .filter(|pair| pair.after_snapshot_id == target.id && pair.before_snapshot_id != target.id)
+    {
+        // Retention may prune the former baseline. Preserve normal retention and
+        // fail closed for exports if the pair can no longer be reconstructed.
+        let retained = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM schema_snapshots WHERE source_id=? AND id=?)",
+        )
+        .bind(source.to_string())
+        .bind(pair.before_snapshot_id.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        retained.then(|| pair.clone())
+    } else {
+        None
+    };
+    // Structural evidence already includes both full definitions, the object,
+    // operation and risk. Avoid serializing large definitions a second time.
+    let item_versions: Vec<_> = items
+        .iter()
+        .map(|i| {
+            (
+                &i.evidence,
+                &i.status,
+                &i.note,
+                (i.kind != "structure").then_some(i),
+            )
+        })
+        .collect();
     // Revisions cover all semantic writers, including imports and other windows, without fragile UI invalidation.
     let revision = digest(&(
         &base,
+        &completed_comparison,
+        blocked_coverage,
         target.id,
         &identity,
         &annotations,
@@ -1066,7 +1251,7 @@ async fn project_workspace(
         &groups,
         &views,
         &receipt,
-        &items,
+        &item_versions,
         &events,
     ));
     let restorable: Vec<bool> = events
@@ -1113,15 +1298,11 @@ async fn project_workspace(
         revision,
         initialized: base.is_some(),
         completed: base.as_ref().is_some_and(|b| b.completed),
-        identity_changed: base.as_ref().is_some_and(|b| b.identity != identity),
+        identity_changed,
+        completed_comparison,
         items,
         events,
-        coverage: if receipt.is_some() {
-            "observedMetadataOnly"
-        } else {
-            "legacyCoverageUnknown"
-        }
-        .into(),
+        coverage: coverage.into(),
     })
 }
 
@@ -1131,7 +1312,7 @@ mod tests {
     use schema_model::{
         ColumnDefinition, DatabaseInfo, DatabaseType, SchemaDefinition, TableDefinition,
     };
-    fn fixture(source: Uuid, changed: bool) -> DatabaseSnapshot {
+    pub(super) fn fixture(source: Uuid, changed: bool) -> DatabaseSnapshot {
         let mut table = TableDefinition::empty("app", "payments");
         table.columns.push(ColumnDefinition {
             name: "order_id".into(),
@@ -1167,7 +1348,7 @@ mod tests {
         snapshot.canonicalize().unwrap();
         snapshot
     }
-    fn request(
+    pub(super) fn request(
         w: &ReviewWorkspace,
         action: &str,
         item: Option<&ReviewItem>,
@@ -1184,7 +1365,7 @@ mod tests {
             text: Some(text.into()),
         }
     }
-    async fn action(
+    pub(super) async fn action(
         store: &LocalSnapshotStore,
         w: &ReviewWorkspace,
         verb: &str,
@@ -1304,6 +1485,425 @@ mod tests {
         assert_eq!(annotations[0].tags, vec!["billing"]);
         assert_eq!(annotations[0].owner.as_deref(), Some("QA"));
     }
+    fn default_fixture(source: Uuid, value: &str) -> DatabaseSnapshot {
+        let mut model = fixture(source, false);
+        model.schemas[0].tables[0].columns[0].default_value = Some(value.into());
+        model.canonicalize().unwrap();
+        model
+    }
+
+    pub(super) async fn start_at(
+        store: &LocalSnapshotStore,
+        snapshot: &DatabaseSnapshot,
+    ) -> ReviewWorkspace {
+        store.save_captured_snapshot(snapshot).await.unwrap();
+        let current = store.change_review(snapshot.source_id).await.unwrap();
+        action(store, &current, "start", None, "").await
+    }
+
+    // Exhaust the 4^3 traces of a one-column round against the real transaction
+    // boundary, including invalid transitions. A capture changes the default
+    // monotonically, so its evidence can never equal that of an earlier target.
+    #[tokio::test]
+    async fn single_item_decisions_follow_the_round_state_machine() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        for trace in 0..64 {
+            let source = Uuid::new_v4();
+            let base = default_fixture(source, "0");
+            start_at(&store, &base).await;
+            let mut target = default_fixture(source, "1");
+            store.save_captured_snapshot(&target).await.unwrap();
+            let mut state = "open";
+            let mut baseline = base.id;
+            let mut current = store.change_review(source).await.unwrap();
+            for step in 0..3 {
+                let verb = ["seen", "defer", "complete", "refresh"][(trace >> (2 * step)) & 3];
+                let previous_target = current.target;
+                let previous_round = current.round_id;
+                let previous_revision = current.revision.clone();
+                let previous_events = current.events.len();
+                let was_complete = state == "complete";
+                let next = match (state, verb) {
+                    (_, "refresh") => Some("open"),
+                    ("open" | "deferred", "seen") => Some("resolved"),
+                    ("open" | "deferred", "defer") => Some("deferred"),
+                    ("resolved", "complete") => Some("complete"),
+                    _ => None,
+                };
+                if verb == "refresh" {
+                    target = default_fixture(source, &(step + 2).to_string());
+                    store.save_captured_snapshot(&target).await.unwrap();
+                } else {
+                    let item = if verb == "complete" {
+                        None
+                    } else {
+                        current.items.first()
+                    };
+                    let req = request(
+                        &current,
+                        verb,
+                        item,
+                        if verb == "defer" { "check" } else { "" },
+                    );
+                    let result = store.apply_change_review(&req).await;
+                    assert_eq!(
+                        result.is_ok(),
+                        next.is_some(),
+                        "trace {trace}, {state} -> {verb}"
+                    );
+                    if next.is_some() {
+                        // Replaying the very same operation must not append a second event.
+                        store.apply_change_review(&req).await.unwrap();
+                    }
+                }
+                current = store.change_review(source).await.unwrap();
+                if next.is_none() {
+                    assert_eq!(current.revision, previous_revision);
+                }
+                state = next.unwrap_or(state);
+                assert_eq!(
+                    current.events.len(),
+                    previous_events + usize::from(next.is_some() && verb != "refresh")
+                );
+                assert_eq!(
+                    current.round_id != previous_round,
+                    was_complete && verb == "refresh"
+                );
+                assert_eq!(current.target, target.id);
+                assert_eq!(current.completed, state == "complete");
+                assert_eq!(current.completed_comparison.is_some(), current.completed);
+                if let Some(pair) = &current.completed_comparison {
+                    assert_eq!(pair.before_snapshot_id, baseline);
+                    assert_eq!(pair.after_snapshot_id, target.id);
+                    assert!(current.items.is_empty());
+                } else {
+                    assert_eq!(current.items.len(), 1);
+                    assert_eq!(current.items[0].status, state);
+                }
+                if was_complete && verb == "refresh" {
+                    baseline = previous_target;
+                }
+                assert_eq!(
+                    current.baseline,
+                    Some(if current.completed {
+                        target.id
+                    } else {
+                        baseline
+                    })
+                );
+                let summary = store.change_review_summary(source).await.unwrap();
+                assert_eq!(summary.target, target.id);
+                assert_eq!(
+                    summary.pending_count,
+                    usize::from(matches!(state, "open" | "deferred"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn same_round_changed_default_reopens_review_without_reopening_unrelated_items() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        start_at(&store, &default_fixture(source, "0")).await;
+        store
+            .save_captured_snapshot(&default_fixture(source, "1"))
+            .await
+            .unwrap();
+        let first = store.change_review(source).await.unwrap();
+        let reviewed = action(&store, &first, "seen", Some(&first.items[0]), "").await;
+        assert_eq!(reviewed.items[0].status, "resolved");
+
+        let mut other = default_fixture(source, "1");
+        other.schemas[0]
+            .tables
+            .push(TableDefinition::empty("app", "unrelated"));
+        other.canonicalize().unwrap();
+        store.save_captured_snapshot(&other).await.unwrap();
+        let refreshed = store.change_review(source).await.unwrap();
+        assert!(
+            refreshed
+                .items
+                .iter()
+                .any(|i| i.key == first.items[0].key && i.status == "resolved")
+        );
+
+        store
+            .save_captured_snapshot(&default_fixture(source, "2"))
+            .await
+            .unwrap();
+        let next = store.change_review(source).await.unwrap();
+        assert_eq!(first.round_id, next.round_id);
+        assert_eq!(next.items[0].status, "open");
+        assert_ne!(first.items[0].evidence, next.items[0].evidence);
+        assert_eq!(next.items[0].before["defaultValue"], "0");
+        assert_eq!(next.items[0].after["defaultValue"], "2");
+        assert!(
+            store
+                .apply_change_review(&request(&next, "complete", None, ""))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_comparison_keeps_original_pair_until_pruned() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        let before = default_fixture(source, "0");
+        let after = default_fixture(source, "1");
+        start_at(&store, &before).await;
+        store.save_captured_snapshot(&after).await.unwrap();
+        let open = store.change_review(source).await.unwrap();
+        let reviewed = action(&store, &open, "seen", Some(&open.items[0]), "").await;
+        let completed = action(&store, &reviewed, "complete", None, "").await;
+        assert_eq!(completed.baseline, Some(after.id));
+        let loaded = store.change_review(source).await.unwrap();
+        let pair = &json!(loaded)["completedComparison"];
+        assert_eq!(pair["beforeSnapshotId"], json!(before.id));
+        assert_eq!(pair["afterSnapshotId"], json!(after.id));
+        assert_eq!(pair["structureRiskSummary"]["medium"], 1);
+        store
+            .prune_snapshots(source, Some(1), None, false)
+            .await
+            .unwrap();
+        let pruned = store.change_review(source).await.unwrap();
+        assert!(pruned.completed);
+        assert!(json!(pruned)["completedComparison"].is_null());
+        assert_ne!(loaded.revision, pruned.revision);
+    }
+
+    #[tokio::test]
+    async fn structure_risk_and_status_filters_preserve_round_counts_and_bind_cursors() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        start_at(&store, &fixture(source, true)).await;
+        let mut next = fixture(source, false);
+        next.schemas[0]
+            .tables
+            .push(TableDefinition::empty("app", "accounts"));
+        next.canonicalize().unwrap();
+        store.save_captured_snapshot(&next).await.unwrap();
+        let review = store.change_review(source).await.unwrap();
+        let mut query = ReviewQuery {
+            view: Some("structure".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let page = page_workspace(review.clone(), &query).unwrap();
+        let first = &page.workspace.items[0];
+        assert_eq!(first.operation_type, Some(OperationType::AlterColumn));
+        assert_eq!(first.risk, Some(RiskLevel::High));
+        assert_eq!(page.structure_risk_summary.high, 1);
+        assert_eq!(page.structure_risk_summary.low, 1);
+        assert_eq!(
+            page.pending_structure_risk_summary,
+            page.structure_risk_summary
+        );
+        query.cursor = page.next_cursor;
+        query.risk = Some(RiskLevel::Low);
+        assert!(page_workspace(review.clone(), &query).is_err());
+        query.risk = None;
+        query.status = Some("pending".into());
+        assert!(page_workspace(review.clone(), &query).is_err());
+        query.cursor = None;
+
+        let mut batch = request(&review, "seenBatch", None, "");
+        batch.item_keys = review.items.iter().map(|i| i.key.clone()).collect();
+        assert!(store.apply_change_review(&batch).await.is_err());
+        assert_eq!(
+            review.revision,
+            store.change_review(source).await.unwrap().revision
+        );
+        let deferred = action(&store, &review, "defer", Some(first), "check existing rows").await;
+        let pending = page_workspace(deferred.clone(), &query).unwrap();
+        assert_eq!(pending.total, 2);
+        assert_eq!(pending.workspace.items[0].status, "deferred");
+        query.status = Some("deferred".into());
+        query.risk = Some(RiskLevel::High);
+        let filtered = page_workspace(deferred.clone(), &query).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.structure_count, 2);
+        assert_eq!(filtered.pending_count, 2);
+        let seen = action(&store, &deferred, "seen", Some(first), "").await;
+        let filtered = page_workspace(seen.clone(), &query).unwrap();
+        assert_eq!(filtered.total, 0);
+        assert_eq!(filtered.structure_risk_summary.high, 1);
+        assert_eq!(filtered.pending_structure_risk_summary.high, 0);
+        assert_eq!(filtered.pending_structure_risk_summary.low, 1);
+        query.status = None;
+        query.risk = None;
+        let first_open = page_workspace(seen, &query).unwrap();
+        assert_eq!(first_open.workspace.items[0].risk, Some(RiskLevel::Low));
+        query.view = Some("events".into());
+        query.status = Some("pending".into());
+        assert!(query.validate().is_err());
+        query.view = Some("impact".into());
+        query.risk = Some(RiskLevel::Low);
+        assert!(query.validate().is_err());
+        query.risk = None;
+        query.status = Some("unknown".into());
+        assert!(query.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn review_coverage_is_global_when_failure_is_filtered_out_and_legacy_data_is_readable() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        let snapshot = fixture(source, false);
+        let w = start_at(&store, &snapshot).await;
+        assert!(!blocked_coverage(&w.items));
+        let completed = action(&store, &w, "complete", None, "").await;
+        assert!(completed.completed_comparison.is_none());
+        store.record_review_capture_failure(source).await.unwrap();
+        let failed = store.change_review(source).await.unwrap();
+        let page = page_workspace(
+            failed,
+            &ReviewQuery {
+                view: Some("structure".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page.workspace.items.is_empty());
+        assert!(page.blocked_coverage);
+        assert!(page.workspace.completed_comparison.is_none());
+
+        let legacy: ReviewItem = serde_json::from_value(json!({
+            "key":"structure:legacy", "kind":"structure", "title":"orders",
+            "object":null, "reason":"addTable", "before":null, "after":"1 columns",
+            "evidence":"legacy", "status":"open", "note":"", "actions":["seen"]
+        }))
+        .unwrap();
+        assert!(legacy.operation_type.is_none() && legacy.risk.is_none());
+        let old_base: Baseline = serde_json::from_value(json!({
+            "snapshot":snapshot.id, "identity":"old", "round":Uuid::new_v4(), "completed":true
+        }))
+        .unwrap();
+        assert!(old_base.completed_comparison.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_capture_requires_refresh_but_duplicate_success_unblocks_review() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        let snapshot = fixture(source, false);
+        store.save_snapshot(&snapshot).await.unwrap();
+        let legacy = store.change_review(source).await.unwrap();
+        assert!(blocked_coverage(&legacy.items));
+        assert_eq!(legacy.coverage, "legacyCoverageUnknown");
+        assert!(
+            store
+                .apply_change_review(&request(&legacy, "start", None, ""))
+                .await
+                .is_err()
+        );
+        assert!(
+            !store
+                .save_captured_snapshot(&snapshot)
+                .await
+                .unwrap()
+                .stored
+        );
+        let current = store.change_review(source).await.unwrap();
+        let started = action(&store, &current, "start", None, "").await;
+        assert!(!blocked_coverage(&started.items));
+        sqlx::query("DELETE FROM change_review_receipts WHERE source_id=?")
+            .bind(source.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let incomplete = store.change_review(source).await.unwrap();
+        for verb in ["complete", "restart"] {
+            assert!(
+                store
+                    .apply_change_review(&request(&incomplete, verb, None, "new starting point"))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            !store
+                .save_captured_snapshot(&snapshot)
+                .await
+                .unwrap()
+                .stored
+        );
+        let recovered = store.change_review(source).await.unwrap();
+        assert_eq!(recovered.coverage, "observedMetadataOnly");
+        assert!(!blocked_coverage(&recovered.items));
+        assert!(
+            action(&store, &recovered, "complete", None, "")
+                .await
+                .completed
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_jump_host_requires_a_new_baseline_even_for_identical_schema() {
+        use schema_model::{DataSourceProfile, SshAuthentication, SshConfig};
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let snapshot = fixture(Uuid::new_v4(), false);
+        let source = snapshot.source_id;
+        let mut profile: DataSourceProfile = serde_json::from_value(json!({
+            "id": source, "displayName": "local", "host": "localhost", "port": 5432,
+            "database": snapshot.database.name, "username": "local", "sslMode": "prefer",
+            "createdAt": Utc::now(), "updatedAt": Utc::now()
+        }))
+        .unwrap();
+        profile.security.ssh = Some(SshConfig {
+            host: "first.example".into(),
+            port: 22,
+            username: "local".into(),
+            authentication: SshAuthentication::Agent,
+            private_key: None,
+            known_hosts: None,
+        });
+        store.save_data_source(&profile).await.unwrap();
+        let first = start_at(&store, &snapshot).await;
+        profile.security.ssh.as_mut().unwrap().host = "other.example".into();
+        let capture = store
+            .save_verified_source(&profile, &snapshot)
+            .await
+            .unwrap();
+        assert!(!capture.stored);
+        let refreshed = store.change_review(source).await.unwrap();
+        assert!(refreshed.identity_changed);
+        assert!(
+            store
+                .apply_change_review(&request(&refreshed, "complete", None, ""))
+                .await
+                .is_err()
+        );
+        let confirmed = action(&store, &refreshed, "restart", None, "new host").await;
+        assert!(!confirmed.identity_changed);
+        assert_ne!(confirmed.round_id, first.round_id);
+    }
+
+    #[tokio::test]
+    async fn legacy_direct_baseline_and_receipt_still_work_without_tunnel_metadata() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        let snapshot = fixture(source, false);
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+        let legacy = json!({
+            "snapshot":snapshot.id, "identity":semantic_model::knowledge::source_identity(None),
+            "round":Uuid::new_v4(), "completed":false
+        });
+        sqlx::query("INSERT INTO change_review_baselines VALUES(?,?)")
+            .bind(source.to_string())
+            .bind(legacy.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE change_review_receipts SET payload_json=json_remove(payload_json, '$.ontologyIdentity') WHERE source_id=?")
+            .bind(source.to_string()).execute(&store.pool).await.unwrap();
+        let w = store.change_review(source).await.unwrap();
+        assert!(!w.identity_changed);
+        assert!(!blocked_coverage(&w.items));
+        assert!(action(&store, &w, "complete", None, "").await.completed);
+    }
+
     #[tokio::test]
     async fn stale_refresh_and_semantic_edits_cannot_complete() {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
@@ -1639,48 +2239,54 @@ mod tests {
                 .is_err()
         );
     }
+
+    pub(super) async fn large_round(store: &LocalSnapshotStore, count: usize) -> (Uuid, Uuid) {
+        let mut base = fixture(Uuid::new_v4(), false);
+        let template = base.schemas[0].tables[0].clone();
+        base.schemas[0].tables = (0..count)
+            .map(|index| {
+                let mut table = template.clone();
+                table.key.name = format!("orders_{index}");
+                table.columns = (0..4)
+                    .map(|col| {
+                        let mut c = template.columns[0].clone();
+                        c.name = format!("field_{col}");
+                        c.ordinal_position = col + 1;
+                        c
+                    })
+                    .collect();
+                table
+            })
+            .collect();
+        base.canonicalize().unwrap();
+        store.save_captured_snapshot(&base).await.unwrap();
+        let w = store.change_review(base.source_id).await.unwrap();
+        action(store, &w, "start", None, "").await;
+        let mut target = base.clone();
+        target.id = Uuid::new_v4();
+        target.captured_at = Utc::now();
+        for table in &mut target.schemas[0].tables {
+            for col in &mut table.columns {
+                col.nullable = true;
+            }
+        }
+        target.canonicalize().unwrap();
+        store.save_captured_snapshot(&target).await.unwrap();
+        (base.source_id, base.id)
+    }
+
     #[tokio::test]
     async fn large_catalog_review_keeps_every_change_and_reports_projection_latency() {
         for count in [500, 2000] {
             let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-            let mut base = fixture(Uuid::new_v4(), false);
-            let template = base.schemas[0].tables[0].clone();
-            base.schemas[0].tables = (0..count)
-                .map(|index| {
-                    let mut table = template.clone();
-                    table.key.name = format!("orders_{index}");
-                    table.columns = (0..4)
-                        .map(|col| {
-                            let mut c = template.columns[0].clone();
-                            c.name = format!("field_{col}");
-                            c.ordinal_position = col + 1;
-                            c
-                        })
-                        .collect();
-                    table
-                })
-                .collect();
-            base.canonicalize().unwrap();
-            store.save_captured_snapshot(&base).await.unwrap();
-            let w = store.change_review(base.source_id).await.unwrap();
-            action(&store, &w, "start", None, "").await;
-            let mut target = base.clone();
-            target.id = Uuid::new_v4();
-            target.captured_at = Utc::now();
-            for table in &mut target.schemas[0].tables {
-                for col in &mut table.columns {
-                    col.nullable = true;
-                }
-            }
-            target.canonicalize().unwrap();
-            store.save_captured_snapshot(&target).await.unwrap();
+            let (source_id, baseline) = large_round(&store, count).await;
             let mut elapsed = Vec::new();
             for _ in 0..10 {
                 let start = std::time::Instant::now();
-                let review = store.change_review(base.source_id).await.unwrap();
+                let review = store.change_review(source_id).await.unwrap();
                 elapsed.push(start.elapsed().as_millis());
                 assert_eq!(review.items.len(), count * 4);
-                assert_eq!(review.baseline, Some(base.id));
+                assert_eq!(review.baseline, Some(baseline));
                 assert!(!review.completed);
             }
             elapsed.sort_unstable();

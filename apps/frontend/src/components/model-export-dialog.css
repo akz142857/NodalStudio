@@ -1,0 +1,37 @@
+.ds-modal-root[open]:has(> .model-export-dialog) {
+  display: grid;
+  place-items: center;
+  background: var(--ds-overlay);
+}
+
+.model-export-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(460px, calc(var(--ds-viewport-width) - 32px));
+  max-height: calc(var(--ds-viewport-height) - 48px);
+  padding: var(--ds-space-4);
+  gap: var(--ds-space-3);
+  box-sizing: border-box;
+  overflow: auto;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow-dialog);
+  font-size: var(--ds-text-control);
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.model-export-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--ds-space-2);
+}
+
+.model-export-dialog h2 { margin: 0; font-size: var(--ds-text-heading); }
+.model-export-dialog p { margin: 0; color: var(--ds-secondary); line-height: 1.5; }
+.model-export-actions button { max-width: 100%; white-space: normal; }

@@ -1,3 +1,4 @@
+import { taskModelEvidence } from "../github/github-evidence";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -9,7 +10,8 @@ import type { AgentRunRecord, AgentTaskRecord, TaskSchemaComparison } from "../c
 import { TaskAcceptance } from "./TaskAcceptance";
 import { worktreePathKey } from "./managed-worktree-items";
 import { MissionPipeline, type MissionPipelineProps } from "./MissionPipeline";
-import { matchesSchemaEvidence, schemaEvidenceStatus } from "./task-evidence";
+import { verifiedMigration } from "../github/publication-evidence";
+import { evidenceTaskSession, matchesSchemaEvidence } from "./task-evidence";
 
 interface Props {
   task: AgentTaskRecord;
@@ -26,7 +28,7 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
   const { t } = useI18n();
   const path = task.deviceWorktreePath;
   const comparison = task.attachedEvidence?.schemaComparison;
-  const migration = task.attachedEvidence?.modelMigrationMarkdown;
+  const migration = taskModelEvidence(task.attachedEvidence);
   const [verificationOpen, setVerificationOpen] = useState(false);
   const runtime = useQuery({
     queryKey: ["agent-pipeline-runtime"],
@@ -49,9 +51,13 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
     refetchInterval: verificationOpen ? 5_000 : false,
   });
   const snapshots = useQuery({
-    queryKey: ["task-evidence-snapshots", comparison?.sourceId, comparison?.beforeId, comparison?.afterId],
-    queryFn: () => Promise.all([getPlatform().getSnapshot(comparison!.beforeId), getPlatform().getSnapshot(comparison!.afterId)]),
-    enabled: Boolean(comparison), networkMode: "always", retry: false,
+    queryKey: ["task-evidence-snapshots", evidenceTaskSession(task), task.updatedAt, comparison, checkout.data?.headCommit, checkout.data?.fingerprint],
+    queryFn: async () => {
+      const platform = getPlatform();
+      const [before, after] = await Promise.all([platform.getSnapshot(comparison!.beforeId), platform.getSnapshot(comparison!.afterId)]);
+      return verifiedMigration(platform, task, checkout.data, before, after);
+    },
+    enabled: Boolean(comparison && checkout.data), networkMode: "always", retry: false,
   });
   const openComparison = useMutation({
     networkMode: "always",
@@ -68,8 +74,8 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
       return { after, changes };
     },
   });
-  const verifying = Boolean(path && (comparison || test) && checkout.isPending) || Boolean(comparison && snapshots.isPending);
-  const status = schemaEvidenceStatus(comparison, checkout.data, snapshots.data?.[0], snapshots.data?.[1]);
+  const verifying = Boolean(path && (comparison || test) && checkout.isPending) || Boolean(comparison && checkout.data && snapshots.isPending);
+  const status = snapshots.data && !snapshots.isError && !checkout.isError ? "attached" : "review";
   const testStale = Boolean(testRun && (verifying || !checkout.data || checkout.isError || testRun.taskRevision !== task.revision
     || !path || !testRun.worktreePath || worktreePathKey(testRun.worktreePath) !== worktreePathKey(path)
     || !testRun.diffFingerprint || testRun.diffFingerprint !== checkout.data.fingerprint

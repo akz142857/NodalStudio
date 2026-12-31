@@ -308,6 +308,8 @@ it("collapses unreadable fields in overview, keeps relation anchors and restores
   expect(container.querySelector(".table-node")).toHaveAttribute("data-overview", "true");
   expect(container.querySelectorAll(".table-column")).toHaveLength(0);
   expect(screen.getByText(/Zoom in for details/)).toHaveTextContent("5 changed");
+  expect(container.querySelector(".table-overview-change")).toHaveTextContent("~ Modified");
+  expect(container.querySelector(".table-change-symbol")).toHaveTextContent("~");
   expect(screen.getByRole("article", { name: "public.orders · Modified" })).toHaveAttribute("data-change", "modified");
   expect(container.querySelector(".table-node > header > .comparison-badge")).not.toBeInTheDocument();
   const handle = container.querySelector<HTMLElement>('[data-handleid="source:user_id:right"]');

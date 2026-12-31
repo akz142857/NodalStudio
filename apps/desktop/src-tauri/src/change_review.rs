@@ -24,9 +24,18 @@ pub async fn get_change_review(
     query: Option<ReviewQuery>,
     state: State<'_, AppState>,
 ) -> Result<ReviewPage, String> {
-    crate::validated_logical_relationships(&state.store, source_id).await?;
     let query = query.unwrap_or_default();
-    query.validate().map_err(safe_store_error)?;
+    if let Some(page) = state
+        .store
+        .change_review_page_without_relationships(source_id, &query)
+        .await
+        .map_err(safe_store_error)?
+    {
+        return Ok(page);
+    }
+    // Relationship statuses can require writes. Keep their guarded validation
+    // and the full transactional read together on the original path.
+    crate::validated_logical_relationships(&state.store, source_id).await?;
     let full = state
         .store
         .change_review(source_id)

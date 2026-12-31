@@ -33,6 +33,20 @@ describe("snapshot change details", () => {
     expect(operationProperties(snapshot, operation, "after")).toMatchObject(properties);
   });
 
+  it("resolves PostgreSQL sequence, extension and custom type details by their full keys", () => {
+    const key = (kind: string) => ({ kind, schema: "public", name: "same" });
+    const project = { ...snapshot, schemas: [{ ...snapshot.schemas[0],
+      sequences: [{ key: key("sequence"), dataType: "bigint", startValue: 1, minValue: 1, maxValue: "9223372036854775807", incrementBy: 2, cycle: false, cacheSize: 1 }],
+      extensions: [{ key: key("extension"), version: "2.0", relocatable: false }],
+      customTypes: [{ key: key("customType"), typeKind: "domain", definition: "price > 0" }],
+    }] };
+    const extract = (kind: string, operationType: SchemaOperation["operationType"]) => operationProperties(project,
+      { object: key(kind), operationType, before: null, after: "new", risk: "low" }, "after");
+    expect(extract("sequence", "alterSequence")).toMatchObject({ incrementBy: 2, maxValue: "9223372036854775807" });
+    expect(extract("extension", "addExtension")).toMatchObject({ version: "2.0" });
+    expect(extract("customType", "addCustomType")).toMatchObject({ definition: "price > 0" });
+  });
+
   it("does not take a same-name object from another schema", () => {
     const operation: SchemaOperation = { operationType: "addIndex", object: { kind: "index", schema: "crm.orders", name: "orders_idx" }, risk: "low", before: null, after: "Summary" };
     expect(operationProperties(snapshot, operation, "after")).toBeUndefined();

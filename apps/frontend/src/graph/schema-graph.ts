@@ -1,5 +1,5 @@
 import { tableNodeId, uniqueLegacyIds } from "./table-identity";
-import { modelTableKey } from "./model-table-changes";
+import { modelTableKey, type ModelTableChange } from "./model-table-changes";
 import { seedCanvasGeometry } from "./canvas-geometry";
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
 import {
@@ -44,6 +44,7 @@ export interface TableNodeData extends Record<string, unknown> {
   relationshipsEditable?: boolean;
   relationshipHighlighted?: boolean;
   inspectorFocused?: boolean;
+  focusedColumn?: string;
   relationshipColumn?: string;
   relationshipConnectTargets?: Record<string, "valid" | "warning" | "invalid">;
 }
@@ -91,6 +92,7 @@ export interface SchemaGraph {
 export interface SchemaGraphOptions {
   query?: string;
   focusNodeId?: string;
+  changeNeighborhood?: { liveChanges?: ReadonlyMap<string, ModelTableChange> };
   selectedNodeId?: string;
   rootNodeIds?: string[];
   relationshipDepth?: number;
@@ -184,6 +186,20 @@ export function buildSchemaGraph(
       logicalRelationships,
     );
     includedIds = new Set([...includedIds].filter((id) => viewIds.has(id)));
+  }
+
+  // Apply this last: a search or saved view remains a hard boundary. Only
+  // declared keys and confirmed links establish neighbors, never name guesses.
+  if (options.changeNeighborhood) {
+    const { liveChanges } = options.changeNeighborhood;
+    const roots = allTables
+      .filter(({ schema, table, changeStatus }) => includedIds.has(tableNodeId(schema, table.key.name))
+        && (changeStatus || liveChanges?.has(modelTableKey(table.key))))
+      .map(({ schema, table }) => tableNodeId(schema, table.key.name));
+    const activeLinks = options.includeLogicalRelationships === false ? []
+      : logicalRelationships.filter((relationship) => relationship.status === "active");
+    const neighbors = relatedTableIds(allTables, roots, 1, activeLinks, options.includePhysicalRelationships !== false);
+    includedIds = new Set([...includedIds].filter((id) => neighbors.has(id)));
   }
 
   const tables = allTables.filter(({ schema, table }) =>
@@ -669,11 +685,13 @@ function relatedTableIds(
   roots: string[],
   depth: number,
   logicalRelationships: LogicalRelationship[] = [],
+  includePhysical = true,
 ): Set<string> {
   const adjacency = new Map<string, Set<string>>();
   for (const { schema, table } of tables) {
     const sourceId = tableNodeId(schema, table.key.name);
     adjacency.set(sourceId, adjacency.get(sourceId) ?? new Set());
+    if (!includePhysical) continue;
     for (const foreignKey of table.foreignKeys) {
       const targetId = tableNodeId(foreignKey.referencedSchema, foreignKey.referencedTable);
       adjacency.set(targetId, adjacency.get(targetId) ?? new Set());

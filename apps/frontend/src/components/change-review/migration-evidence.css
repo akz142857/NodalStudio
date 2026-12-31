@@ -1,0 +1,30 @@
+.migration-evidence-reason {
+  max-width: 26em;
+  color: var(--ds-secondary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.model-export-dialog.migration-evidence-dialog { width: min(680px, calc(var(--ds-viewport-width) - 32px)); }
+.migration-evidence-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+}
+.migration-evidence-dialog p[role="alert"] { color: var(--ds-danger); }
+
+.migration-evidence-dialog pre {
+  flex: 1 1 auto;
+  min-height: 80px;
+  max-height: calc(var(--ds-viewport-height) * 0.5);
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: 0;
+  padding: var(--ds-space-3);
+  background: var(--ds-window);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+  line-height: 1.55;
+}

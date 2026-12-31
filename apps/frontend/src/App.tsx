@@ -1,3 +1,5 @@
+import { Button } from "./design-system/Button";
+import { tableForChild } from "./components/schema-change-details";
 import { useNumberShortcuts } from "./components/use-number-shortcuts";
 import { useCompactInspector } from "./components/use-compact-inspector";
 import { createHandoffInbox, type Receipt } from "./components/agents/agent-handoff";
@@ -179,6 +181,7 @@ async function loadAgentDatabaseContext(sourceId: string) {
 }
 
 const SettingsPage = lazy(() => import("./components/SettingsPage").then((module) => ({ default: module.SettingsPage })));
+const ModelReviewExample = lazy(() => import("./components/change-review/ModelReviewExample").then(module => ({ default: module.ModelReviewExample })));
 const ChangeReviewWorkspace = lazy(() => import("./components/change-review/ChangeReviewWorkspace").then((module) => ({ default: module.ChangeReviewWorkspace })));
 const OntologyWorkspace = lazy(() => import("./components/ontology/OntologyWorkspace").then((module) => ({ default: module.OntologyWorkspace })));
 const CodeReviewWorkspace = lazy(() => import("./components/code-view/CodeReviewWorkspace").then((module) => ({ default: module.CodeReviewWorkspace })));
@@ -313,6 +316,10 @@ export function App() {
     return () => observer.disconnect();
   }, [ddlMounted, ddlPreviewOpen]);
   const [reviewView, setReviewView] = useState<"review" | "history">("review");
+  const [visibleTableCount, setVisibleTableCount] = useState<number>();
+  const [reviewReturn, setReviewReturn] = useState<{ snapshot: DatabaseSnapshot; view: SavedView | undefined; expanded: boolean }>();
+  const [exampleOpen, setExampleOpen] = useState(false);
+  const [modelConnectionRequest, setModelConnectionRequest] = useState<(() => void) | null>(null);
   const [reviewEntryView, setReviewEntryView] = useState<"impact" | "structure">("impact");
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const [ontologySelection, setOntologySelection] = useState<{ sourceId: string; id: string }>();
@@ -516,6 +523,11 @@ export function App() {
   const searchStore = databaseVisible ? databaseSearchStore : modelSearchStore;
   // The resolved mode also covers startup restoration and navigation initiated by a workspace.
   if (modelVisible && snapshot && !modelMounted) setModelMounted(true);
+  const reviewing = modelMode === "changes" && reviewView === "review";
+  const returning = reviewReturn && reviewReturn.snapshot === snapshot && !historyPreview;
+  if (reviewReturn && !returning) setReviewReturn(undefined);
+  if (exampleOpen && snapshot) setExampleOpen(false);
+  if (mode !== "explore" && modelConnectionRequest) setModelConnectionRequest(null);
   if (modelMode !== lastModelMode) setLastModelMode(modelMode);
   if (databaseVisible && !databaseVisited) setDatabaseVisited(true);
   if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
@@ -597,16 +609,26 @@ export function App() {
       ? collectModelTableChanges(snapshot, modelChangeSet, diagnostics) : undefined;
     return { modelTableChanges, ambiguousChanges: diagnostics.ambiguous };
   }, [modelChangeSet, snapshot]);
-  const openChangeReview = useCallback((view: "impact" | "structure" = "impact") => {
+  const openChangeReview = useCallback((view?: "impact" | "structure") => {
+    if (!view && returning) {
+      setObjectDocument(undefined);
+      setSavedView(reviewReturn.view);
+      setRightPanel(current => ({ ...current, expanded: reviewReturn.expanded }));
+      setReviewReturn(undefined);
+      setReviewView("review"); setMode("changes"); setPreflightOpen(false);
+      clearRelationshipSearch("explore"); setToolsOpen(false); setRefreshReviewTarget(undefined);
+      return;
+    }
+    setReviewReturn(undefined);
     setOntologyReviewSelection(undefined);
     setReviewView("review");
-    setReviewEntryView(view);
+    setReviewEntryView(view ?? "impact");
     setMode("changes");
     setPreflightOpen(false);
     clearRelationshipSearch("explore");
     setToolsOpen(false);
     setRefreshReviewTarget(undefined);
-  }, [clearRelationshipSearch, setPreflightOpen]);
+  }, [clearRelationshipSearch, setPreflightOpen, returning, reviewReturn, setRightPanel]);
   useEffect(() => {
     const openReview = () => openChangeReview();
     window.addEventListener("nodalstudio:change-review", openReview);
@@ -790,16 +812,20 @@ export function App() {
   const ontologyDefinitionId = ontologySelection?.sourceId === ontologySnapshot?.sourceId ? ontologySelection?.id : undefined;
   const postgresExport = runtime.data?.kind === "desktop" && snapshot?.database.databaseType === "postgreSql" && !historyPreview;
   const postgresDump = postgresExport && runtime.data?.distribution !== "macAppStore";
-  const domainWorkspace = useRef({ snapshot, semantics, semanticsSnapshot, savedView, runtimeKind: runtime.data?.kind, mode, reviewView, historyPreview });
+  // Leaving Explore invalidates all open gestures, even if we return to the same snapshot.
+  const writeSession = useMemo(() => ({ snapshot, mode, historyPreview, kind: runtime.data?.kind }),
+    [snapshot, mode, historyPreview, runtime.data?.kind]);
+  const writableModel = writeSession.kind === "desktop" && !historyPreview && mode === "explore";
+  const domainWorkspace = useRef({ writeSession, snapshot, semantics, semanticsSnapshot, savedView, runtimeKind: runtime.data?.kind, mode, reviewView, historyPreview });
   const pendingDomainUpdates = useRef(new Set<string>());
   useLayoutEffect(() => {
-    domainWorkspace.current = { snapshot, semantics, semanticsSnapshot, savedView, runtimeKind: runtime.data?.kind, mode, reviewView, historyPreview };
-  }, [snapshot, semantics, semanticsSnapshot, savedView, runtime.data?.kind, mode, reviewView, historyPreview]);
+    domainWorkspace.current = { writeSession, snapshot, semantics, semanticsSnapshot, savedView, runtimeKind: runtime.data?.kind, mode, reviewView, historyPreview };
+  }, [writeSession, snapshot, semantics, semanticsSnapshot, savedView, runtime.data?.kind, mode, reviewView, historyPreview]);
 
   const addTablesToDomain = useCallback(async (domainId: string, tableKeys: ObjectKey[]) => {
     const workspace = domainWorkspace.current;
     const currentSnapshot = workspace.snapshot;
-    if (!currentSnapshot || workspace.runtimeKind !== "desktop" || workspace.mode !== "explore" || workspace.semanticsSnapshot !== currentSnapshot) {
+    if (!currentSnapshot || !writableModel || workspace.writeSession !== writeSession || activeSemanticSession.current !== semanticSession || workspace.semanticsSnapshot !== currentSnapshot) {
       throw new Error(translate("navigation.openALoadedDatabaseDiagramInTheDesktop"));
     }
     const group = workspace.semantics.domainGroups.find((item) => item.id === domainId && item.sourceId === currentSnapshot.sourceId);
@@ -811,7 +837,7 @@ export function App() {
     pendingDomainUpdates.current.add(updateKey);
     try {
       const saved = await platform.saveDomainGroup(addition.input);
-      if (domainWorkspace.current.snapshot?.sourceId === currentSnapshot.sourceId) {
+      if (domainWorkspace.current.snapshot === currentSnapshot && !domainWorkspace.current.historyPreview) {
         setSemantics((current) => ({ ...current, domainGroups: current.domainGroups.map((item) => item.id === saved.id ? saved : item) }));
         setSavedView((current) => current?.id === `domain:${saved.id}` ? { ...current, rootTableKeys: saved.tableKeys, name: saved.name, updatedAt: saved.updatedAt } : current);
       }
@@ -819,7 +845,7 @@ export function App() {
     } finally {
       pendingDomainUpdates.current.delete(updateKey);
     }
-  }, [translate]);
+  }, [translate, writableModel, writeSession, semanticSession]);
 
   const adaptationEnabled = runtime.data?.kind === "desktop" && settings.app.privacy.localAdaptation;
   const liveAdaptation = Boolean(adaptationEnabled && !historyPreview && snapshot && recentSnapshots.data?.[0] === snapshot.id);
@@ -1570,32 +1596,52 @@ export function App() {
     };
   }, [runtime.data?.kind, snapshot]);
 
+  const inspectingHistory = historyPreview || (mode === "changes" && reviewView === "history");
+
+
+  // An open menu, dialog or pending gesture can retain a callback from an older canvas.
+  const requireCurrentModel = useCallback((sourceId?: string, snapshotId?: string) => {
+    const current = domainWorkspace.current;
+    if (!snapshot || !writableModel || current.writeSession !== writeSession
+      || activeSemanticSession.current !== semanticSession
+      || (sourceId !== undefined && sourceId !== snapshot.sourceId)
+      || (snapshotId !== undefined && snapshotId !== snapshot.id)) {
+      throw new Error(translate("navigation.historicalLayoutsAreTemporaryReturnToTheLatest"));
+    }
+    return snapshot;
+  }, [snapshot, semanticSession, writableModel, writeSession, translate]);
+
   async function saveAnnotation(input: SaveAnnotationInput) {
+    if (!snapshot || input.sourceId !== snapshot.sourceId || inspectingHistory || domainWorkspace.current.historyPreview
+      || (domainWorkspace.current.mode === "changes" && domainWorkspace.current.reviewView === "history")
+      || activeSemanticSession.current !== semanticSession || domainWorkspace.current.snapshot !== snapshot) {
+      throw new Error(translate("navigation.historicalLayoutsAreTemporaryReturnToTheLatest"));
+    }
     await platform.saveAnnotation(input);
     await refreshSemantics();
   }
 
   const createLogicalRelationship = useCallback(async (input: SaveLogicalRelationshipInput) => {
-    const relationship = await platform.createLogicalRelationship(input);
+    const relationship = await platform.createLogicalRelationship(input, requireCurrentModel(input.sourceId).id);
     await refreshSemantics();
     return relationship;
-  }, [refreshSemantics]);
+  }, [refreshSemantics, requireCurrentModel]);
 
   const updateLogicalRelationship = useCallback(async (input: SaveLogicalRelationshipInput) => {
-    const relationship = await platform.updateLogicalRelationship(input);
+    const relationship = await platform.updateLogicalRelationship(input, requireCurrentModel(input.sourceId).id);
     await refreshSemantics();
     return relationship;
-  }, [refreshSemantics]);
+  }, [refreshSemantics, requireCurrentModel]);
 
-  const deleteLogicalRelationship = useCallback(async (relationshipId: string) => {
-    if (!snapshot) return;
-    await platform.deleteLogicalRelationship(snapshot.sourceId, relationshipId);
+  const deleteLogicalRelationship = useCallback(async (relationshipId: string, expectedVersion: number) => {
+    const currentModel = requireCurrentModel();
+    await platform.deleteLogicalRelationship(currentModel.sourceId, relationshipId, currentModel.id, expectedVersion);
     await refreshSemantics();
-  }, [snapshot, refreshSemantics]);
+  }, [requireCurrentModel, refreshSemantics]);
 
   const ignoreRelationshipInference = useCallback(async (relationshipKey: string) => {
-    if (!snapshot) return;
-    const ignored = await platform.ignoreRelationshipInference(snapshot.sourceId, relationshipKey);
+    const currentModel = requireCurrentModel();
+    const ignored = await platform.ignoreRelationshipInference(currentModel.sourceId, relationshipKey, currentModel.id);
     if (activeSemanticSession.current !== semanticSession) return;
     setSemantics((current) => ({
       ...current,
@@ -1604,45 +1650,57 @@ export function App() {
         ...current.ignoredRelationshipInferences.filter((item) => item.relationshipKey !== relationshipKey),
       ],
     }));
-  }, [snapshot, semanticSession]);
+  }, [requireCurrentModel, semanticSession]);
 
   const restoreRelationshipInference = useCallback(async (relationshipKey: string) => {
-    if (!snapshot) throw new Error(translate("navigation.selectADataSourceToRestoreThisCandidate"));
-    await platform.restoreRelationshipInference(snapshot.sourceId, relationshipKey);
+    const currentModel = requireCurrentModel();
+    await platform.restoreRelationshipInference(currentModel.sourceId, relationshipKey, currentModel.id);
     if (activeSemanticSession.current !== semanticSession) return;
     setSemantics((current) => ({ ...current,
       ignoredRelationshipInferences: current.ignoredRelationshipInferences.filter((item) => item.relationshipKey !== relationshipKey),
     }));
-  }, [snapshot, semanticSession, translate]);
+  }, [requireCurrentModel, semanticSession]);
 
   const relationshipBatchApi = useMemo<import("./platform/relationship-batches").RelationshipBatchApi>(() => ({
-    preview: (input) => platform.previewRelationshipBatch(input),
-    apply: async (input) => { const batch = await platform.applyRelationshipBatch(input); await refreshSemantics(); return batch; },
+    preview: async (input) => {
+      requireCurrentModel(input.sourceId, input.snapshotId);
+      return platform.previewRelationshipBatch(input);
+    },
+    apply: async (input) => {
+      requireCurrentModel(input.request.sourceId, input.request.snapshotId);
+      const batch = await platform.applyRelationshipBatch(input);
+      await refreshSemantics();
+      return batch;
+    },
     list: (sourceId) => platform.listRelationshipBatches(sourceId),
-    undo: async (sourceId, batchId) => { const batch = await platform.undoRelationshipBatch(sourceId, batchId); await refreshSemantics(); return batch; },
-  }), [refreshSemantics]);
+    undo: async (sourceId, batchId) => {
+      const batch = await platform.undoRelationshipBatch(sourceId, batchId, requireCurrentModel(sourceId).id);
+      await refreshSemantics();
+      return batch;
+    },
+  }), [refreshSemantics, requireCurrentModel]);
 
   const saveCanvasLayout = useCallback(async (positions: Record<string, import("./platform/types").CanvasNodeLayout>, viewport?: import("./platform/types").CanvasLayout["viewport"]) => {
-    if (!snapshot || historyPreview || mode !== "explore") throw new Error(translate("navigation.historicalLayoutsAreTemporaryReturnToTheLatest"));
+    if (!snapshot || !writableModel || domainWorkspace.current.writeSession !== writeSession || activeSemanticSession.current !== semanticSession) throw new Error(translate("navigation.historicalLayoutsAreTemporaryReturnToTheLatest"));
     const viewId = savedView && !savedView.id.startsWith("domain:") ? savedView.id : null;
     await platform.saveLayout(snapshot.sourceId, viewId, positions, viewport, snapshot.id);
     if (activeSemanticSession.current !== semanticSession) return;
     const layout = { sourceId: snapshot.sourceId, viewId, positions, viewport, updatedAt: new Date().toISOString() };
     setSemantics((current) => ({ ...current, ...(viewId ? {} : { layout }), viewLayouts: [...(current.viewLayouts ?? []).filter((item) => item.viewId !== viewId), layout] }));
-  }, [snapshot, savedView, historyPreview, mode, semanticSession, translate]);
+  }, [snapshot, savedView, writableModel, writeSession, semanticSession, translate]);
 
   const saveModelView = useCallback(async (input: import("./platform/types").SaveViewInput) => {
-    if (!snapshot || historyPreview || mode !== "explore" || input.sourceId !== snapshot.sourceId || input.snapshotId !== snapshot.id) throw new Error(translate("navigation.returnToTheLatestModelToSaveViews"));
+    if (!snapshot || !writableModel || domainWorkspace.current.writeSession !== writeSession || activeSemanticSession.current !== semanticSession || input.sourceId !== snapshot.sourceId || input.snapshotId !== snapshot.id) throw new Error(translate("navigation.returnToTheLatestModelToSaveViews"));
     const view = await platform.saveView(input);
     if (activeSemanticSession.current === semanticSession) {
       setSemantics((current) => ({ ...current, savedViews: [...current.savedViews.filter((item) => item.id !== view.id), view],
         viewLayouts: input.positions ? [...(current.viewLayouts ?? []).filter((item) => item.viewId !== view.id), { sourceId: view.sourceId, viewId: view.id, positions: input.positions, viewport: input.viewport, updatedAt: view.updatedAt }] : current.viewLayouts }));
     }
     return view;
-  }, [snapshot, historyPreview, mode, semanticSession, translate]);
+  }, [snapshot, writableModel, writeSession, semanticSession, translate]);
 
   const deleteModelView = useCallback(async (id: string) => {
-    if (!snapshot || historyPreview || semanticsSnapshot !== snapshot) throw new Error(translate("navigation.returnToTheLatestModelToDeleteViews"));
+    if (!snapshot || !writableModel || domainWorkspace.current.writeSession !== writeSession || activeSemanticSession.current !== semanticSession || semanticsSnapshot !== snapshot) throw new Error(translate("navigation.returnToTheLatestModelToDeleteViews"));
     await platform.deleteView(snapshot.sourceId, id, snapshot.id);
     try {
       const preference = `nodalstudio:last-view:${snapshot.sourceId}`;
@@ -1657,7 +1715,7 @@ export function App() {
     }
     setSemantics((current) => ({ ...current, savedViews: current.savedViews.filter((item) => item.id !== id), viewLayouts: current.viewLayouts?.filter((item) => item.viewId !== id) }));
     if (domainWorkspace.current.savedView?.id === id) applyView(undefined);
-  }, [snapshot, historyPreview, semanticsSnapshot, semanticSession, applyView, translate]);
+  }, [snapshot, writableModel, writeSession, semanticsSnapshot, semanticSession, applyView, translate]);
 
   function rememberLatestWorkspace() {
     if (snapshot && !historyPreview) latestWorkspace.current = { snapshot, view: savedView };
@@ -2445,7 +2503,7 @@ export function App() {
       available: rightSidebarAvailable, shortcut: rightInspectorShortcut },
     { id: "fit", group: "view", icon: "fit", label: t("navigation.fitERCanvas"), keywords: "zoom model 缩放 适应 完整",
       available: canvasAvailable, shortcut: appShortcut(bindings.fitCanvas) },
-    { id: "view-all", group: "view", icon: "table", label: t("navigation.viewAllDatabaseTables"), keywords: "global overview exit focus 完整模型 退出聚焦", available: canvasAvailable },
+    { id: "view-all", group: "view", icon: "table", label: t("navigation.viewAllDatabaseTables"), keywords: "fit current view exit focus 适配当前视图 退出聚焦", available: canvasAvailable },
     { id: "focus-selected", group: "view", icon: "select", label: t("navigation.focusSelectedTable"), keywords: "isolate relationship table 关系 邻居",
       available: focusCanvasAvailable, shortcut: appShortcut(bindings.focusSelectedTable) },
     { id: "relayout", group: "view", icon: "canvas", label: t("navigation.reLayoutERCanvas"), keywords: "auto layout 整理 排列",
@@ -3218,7 +3276,7 @@ export function App() {
             enabled={runtime.data?.kind === "desktop"}
             platform={platform}
             sourcesRevision={sourcesRevision}
-            createRequest={agentConnectionRequest}
+            createRequest={agentConnectionRequest ?? modelConnectionRequest}
             onSnapshot={(result) => handleCapture(result, mode === "database")}
             onOpenDatabase={(result) => {
               if (result.snapshot.sourceId !== domainWorkspace.current.snapshot?.sourceId) setInitializingDatabaseSnapshot(result.snapshot);
@@ -3850,40 +3908,41 @@ export function App() {
             <div className="workspace-mode-content" hidden={!modelVisible}>
               {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
               {snapshot && !preflightOpen && !documentVisible ? (
-                <div className="model-subview-toolbar">
+                <div className="model-subview-toolbar" role="group" aria-label={t("navigation.workspaceActions")}>
                   {ontologySnapshot ? (
                     <Segmented<"er" | "ontology" | "changes">
                       label={t("navigation.modelView")}
                       value={modelMode === "changes" ? "changes" : modelSubView}
                       onChange={(next) => {
-                        if (next === "changes") return;
+                        if (next === "changes") { if (!reviewing) openChangeReview(); return; }
                         if (next === "ontology") setOntologySelection(undefined);
                         setModelSubView(next);
                         if (modelMode !== "explore") setMode("explore");
                       }}
                       options={[
-                        { value: "er", label: t("navigation.erModel") },
-                        { value: "ontology", label: t("ontology.title") },
+                        { value: "er", label: i18n.locale === "zh-CN" ? "关系图" : t("navigation.erModel") },
+                        { value: "changes", label: pendingReviewCount
+                          ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges"),
+                          title: t("navigation.reviewChangesHelp") },
+                        { value: "ontology", label: i18n.locale === "zh-CN" ? "业务口径" : t("ontology.title"),
+                          title: i18n.locale === "zh-CN" ? "业务口径 · 订单付款模板" : "Ontology · Order payment template" },
                       ]}
                     />
                   ) : <div />}
-                  <div className="workspace-tools" role="group" aria-label={t("navigation.workspaceActions")}>
-                    {ontologySnapshot && <IconButton icon="list" className="review-entry" label={pendingReviewCount
-                      ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges")}
-                      description={t("navigation.reviewChangesHelp")} aria-pressed={modelMode === "changes" && reviewView === "review"}
-                      onClick={() => openChangeReview()}>
-                      <span className="review-entry-label" aria-hidden="true">{t("navigation.reviewChanges")}</span>
-                      {pendingReviewCount > 0 && <span className="review-entry-count" aria-hidden="true">{i18n.formatNumber(pendingReviewCount)}</span>}
-                    </IconButton>}
-                    <StructureTools snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
+                  {returning && !reviewing && <div className="ds-surface"><Button size="small" onClick={() => openChangeReview()}>
+                    {i18n.locale === "zh-CN" ? "返回复核" : "Back to review"}
+                  </Button></div>}
+                  {modelMode === "changes" ? <div className="review-mode-switch">
+                    <Segmented label={t("navigation.reviewView")} value={reviewView} onChange={setReviewView}
+                      options={[{ value: "review", label: t("navigation.currentReview") }, { value: "history", label: t("navigation.historyComparison") }]} />
+                  </div> : null}
+                  <div className="workspace-tools">
+                    <StructureTools snapshot={snapshot} visibleTableCount={modelMode === "explore" && modelSubView === "er" ? visibleTableCount : undefined}
+                      semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
                       open={toolsOpen} onOpenChange={setToolsOpen} onPreviewDdl={(trigger) => setDdlPreviewOpen(true, trigger)} onPreflight={() => setPreflightOpen(true)} />
                   </div>
                 </div>
               ) : null}
-              {modelMode === "changes" ? <div className="changes-view-toolbar">
-                <Segmented label={t("navigation.reviewView")} value={reviewView} onChange={setReviewView}
-                  options={[{ value: "review", label: t("navigation.currentReview") }, { value: "history", label: t("navigation.historyComparison") }]} />
-              </div> : null}
               {!preflightOpen && modelMode === "changes" && reviewView === "history" && changeSet ? (
                 <div className="changes-view-toolbar">
                   <Segmented
@@ -3901,12 +3960,13 @@ export function App() {
                   const table = snapshot.schemas.flatMap((schema) => schema.tables).find((item) => item.key.schema === key.schema && item.key.name === key.name);
                   if (table) locateSearchResult({ schema: key.schema, table, matchingColumns: [] });
                 }} /> : null}
-              {modelMode === "changes" && reviewView === "review" && snapshot ? (
-                runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
+              {snapshot && (reviewing || returning) && <WorkspaceVisibleContext.Provider value={modelVisible && reviewing}>
+                <div className="workspace-mode-content" hidden={!reviewing}>
+                {runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
                   codeProjectId={codeProjectId}
                   onOpenCodeLocation={hasCodeWorkspace ? handleOpenCodeLocation : undefined}
                   onOntologyClosed={() => void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) })}
-                  snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialView={reviewEntryView}
+                  snapshot={ontologySnapshot} initialView={reviewEntryView} autoSelectStructure
                   initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
                   onOpenOntology={ontologySnapshot ? (id) => {
                     setOntologySelection({ sourceId: ontologySnapshot.sourceId, id });
@@ -3914,11 +3974,25 @@ export function App() {
                     setModelSubView("ontology");
                     setMode("explore");
                   } : undefined} onLocate={(key) => {
-                  const table = snapshot.schemas.flatMap(s => s.tables).find(t => t.key.schema === key.schema && (t.key.name === key.name || key.name.startsWith(`${t.key.name}.`)));
-                  if (table) locateSearchResult({ schema: table.key.schema, table, matchingColumns: [] });
-                  return Boolean(table);
-                }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
-              ) : showingModelOntology && ontologySnapshot && !preflightOpen && !documentVisible ? (
+                    if (findDocumentObject(snapshot, key)) {
+                      setReviewReturn({ snapshot, view: savedView, expanded: rightPanel.expanded });
+                      openObjectDocument(key);
+                      return true;
+                    }
+                    const tables = snapshot.schemas.flatMap(schema => schema.tables);
+                    const table = key.kind === "table"
+                      ? tables.find(t => t.key.schema === key.schema && t.key.name === key.name)
+                      : ["column", "primaryKey", "foreignKey", "constraint", "index"].includes(key.kind)
+                        ? tableForChild(snapshot, key) : undefined;
+                    if (!table || (key.kind === "column" && !table.columns.some(c => c.name === key.name))) return false;
+                    setReviewReturn({ snapshot, view: savedView, expanded: rightPanel.expanded });
+                    if (key.kind === "column") locateColumn(table, key.name);
+                    else locateTable(table);
+                    return true;
+                }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>}
+                </div>
+              </WorkspaceVisibleContext.Provider>}
+              {reviewing && snapshot ? null : showingModelOntology && ontologySnapshot && !preflightOpen && !documentVisible ? (
                 <div className="model-ontology-host">
                   {!ontologyRequiresNewerMySql ? (
                     <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
@@ -3991,17 +4065,19 @@ export function App() {
                     ambiguousChanges={ambiguousChanges}
                     onSelectTable={inspectTable}
                     selectedTable={selectedTable}
+                    onVisibleTableCount={modelMode === "explore" ? setVisibleTableCount : undefined}
+                    focusedColumn={columnFocus?.snapshot === snapshot && columnFocus?.table === selectedTable ? columnFocus?.name : undefined}
                     locateRequest={modelMode === "explore" ? locateRequest : undefined}
                     onLocateComplete={finishLocate}
                     navigationReady={semanticsSettledSnapshot === snapshot}
                     semantics={semantics}
-                    onAddTablesToDomain={runtime.data?.kind === "desktop" && modelMode === "explore" && semanticsSnapshot === snapshot ? addTablesToDomain : undefined}
+                    onAddTablesToDomain={writableModel && semanticsSnapshot === snapshot ? addTablesToDomain : undefined}
                     savedView={savedView}
                     temporaryViewKind={historyPreview ? "historical" : undefined}
                     temporaryViewLabel={historyPreview ? t("navigation.historicalSnapshot") : undefined}
-                    onApplyView={!historyPreview ? applyView : undefined}
-                    onSaveView={!historyPreview ? saveModelView : undefined}
-                    onDeleteView={!historyPreview ? deleteModelView : undefined}
+                    onApplyView={writableModel ? applyView : undefined}
+                    onSaveView={writableModel ? saveModelView : undefined}
+                    onDeleteView={writableModel ? deleteModelView : undefined}
                     onSaveLayout={saveCanvasLayout}
                     layoutLoaded={semanticsSnapshot === snapshot}
                     canvasSettings={settings.app.canvas}
@@ -4013,18 +4089,22 @@ export function App() {
                     onOpenQuery={querySupported ? openTableInQuery : undefined}
                     onOpenSqlQuery={querySupported ? openSqlInQuery : undefined}
                     onAskAgent={desktopShortcuts && !historyPreview ? (keys) => askAgentAboutTables(keys, "model") : undefined}
-                    onValidateLogicalRelationship={runtime.data?.kind === "desktop" ? (input) => platform.validateLogicalRelationship(input) : undefined}
-                    onCreateLogicalRelationship={runtime.data?.kind === "desktop" ? createLogicalRelationship : undefined}
-                    onUpdateLogicalRelationship={runtime.data?.kind === "desktop" ? updateLogicalRelationship : undefined}
-                    onDeleteLogicalRelationship={runtime.data?.kind === "desktop" ? deleteLogicalRelationship : undefined}
-                    onIgnoreRelationshipInference={runtime.data?.kind === "desktop" ? ignoreRelationshipInference : undefined}
-                    onRestoreRelationshipInference={runtime.data?.kind === "desktop" ? restoreRelationshipInference : undefined}
-                    relationshipBatchApi={runtime.data?.kind === "desktop" ? relationshipBatchApi : undefined}
+                    onValidateLogicalRelationship={writableModel ? async (input) => { requireCurrentModel(input.sourceId); return platform.validateLogicalRelationship(input); } : undefined}
+                    onCreateLogicalRelationship={writableModel ? createLogicalRelationship : undefined}
+                    onUpdateLogicalRelationship={writableModel ? updateLogicalRelationship : undefined}
+                    onDeleteLogicalRelationship={writableModel ? deleteLogicalRelationship : undefined}
+                    onIgnoreRelationshipInference={writableModel ? ignoreRelationshipInference : undefined}
+                    onRestoreRelationshipInference={writableModel ? restoreRelationshipInference : undefined}
+                    relationshipBatchApi={writableModel ? relationshipBatchApi : undefined}
                     onClearSearch={() => setModelQuery("")}
                   />
                 )}</DeferredSearchQuery>
                 </LocalAdaptationEnabled.Provider>
                 </div>
+              ) : exampleOpen ? (
+                <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+                  <ModelReviewExample onClose={() => setExampleOpen(false)} />
+                </Suspense>
               ) : (
                 <>
                   <div className="canvas-grid" />
@@ -4036,11 +4116,18 @@ export function App() {
                         ? t("navigation.chooseASavedConnectionFromTheDatabasePicker")
                         : t("navigation.connectADatabaseToGenerateAnERMap")}
                     </p>
+                    <div className="model-hero-actions ds-surface">
+                      {runtime.data?.kind === "desktop" && <Button variant="primary" onClick={() => {
+                        setLeftPanel(current => ({ ...current, expanded: true }));
+                        setModelConnectionRequest(() => () => setModelConnectionRequest(null));
+                      }}>{i18n.locale === "zh-CN" ? "连接数据库" : "Connect database"}</Button>}
+                      <Button onClick={() => setExampleOpen(true)}>{i18n.locale === "zh-CN" ? "试用订单示例" : "Try order example"}</Button>
+                    </div>
                   </div>
                 </>
               )}
               {preflightMounted && !preflightOpen && snapshot && modelMode === "explore" ? <div className="preflight-resume ds-surface"><button onClick={() => setPreflightOpen(true)}>{t("preflight.resume")}</button></div> : null}
-              {documentVisible && snapshot && documentObject ? <ObjectDocument key={JSON.stringify([snapshot.id, documentObject.key])} snapshot={snapshot} object={documentObject} onClose={closeObjectDocument} onSelect={openObjectDocument} onSelectTable={locateTable} /> : null}
+              {documentVisible && snapshot && documentObject ? <ObjectDocument key={JSON.stringify([snapshot.id, documentObject.key])} snapshot={snapshot} object={documentObject} onClose={returning ? () => openChangeReview() : closeObjectDocument} onSelect={openObjectDocument} onSelectTable={locateTable} /> : null}
             </div>
             </WorkspaceVisibleContext.Provider>
           ) : null}
@@ -4128,9 +4215,9 @@ export function App() {
               setMode("explore");
               applyView(view);
             }}
-            historyPreview={historyPreview}
-            onOpenQuery={querySupported && !historyPreview && !historicalSelection ? openTableInQuery : undefined}
-            onAskAgent={desktopShortcuts && !historyPreview && !historicalSelection ? (table) => askAgentAboutTables([table.key], "model") : undefined}
+            historyPreview={inspectingHistory}
+            onOpenQuery={querySupported && !inspectingHistory && !historicalSelection ? openTableInQuery : undefined}
+            onAskAgent={desktopShortcuts && !inspectingHistory && !historicalSelection ? (table) => askAgentAboutTables([table.key], "model") : undefined}
             codeProjectId={codeProjectId}
             onOpenCodeLocation={hasCodeWorkspace ? handleOpenCodeLocation : undefined}
             onOpenSettings={openSettings}

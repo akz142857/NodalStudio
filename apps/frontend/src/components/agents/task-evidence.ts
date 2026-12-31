@@ -1,6 +1,29 @@
+import { worktreePathKey } from "./worktree-path-key";
 import type { DatabaseSnapshot, SchemaChangeSet } from "../../platform";
 import type { WorkspaceFingerprint } from "../../platform/agent-cli-driver";
 import type { AgentTaskRecord, TaskSchemaComparison } from "../code-view/agents/agent-types";
+
+/** No mutable timestamps or local labels. A replan, different checkout, PR
+ * revision, or rebind to another external task invalidates the old evidence. */
+export function evidenceTaskBinding(task: AgentTaskRecord): string {
+  const ref = task.externalRef;
+  return JSON.stringify([1, task.repoKey, task.id, task.revision, task.baseCommit, task.targetCommit,
+    ref?.host, ref?.repoId, ref?.owner, ref?.repo, ref?.kind, ref?.number, ref?.url, ref?.baseSha, ref?.headSha,
+    ref?.linkedPrNumber, ref?.linkedPrUrl]);
+}
+
+// Only use the local path in ephemeral UI keys. The sync engine removes the
+// device path from task payloads, so never duplicate it in an attachment.
+export function evidenceTaskSession(task: AgentTaskRecord) {
+  return JSON.stringify([evidenceTaskBinding(task), task.deviceWorktreePath]);
+}
+
+export async function checkoutStamp(task: AgentTaskRecord) {
+  if (!task.deviceWorktreePath || !globalThis.crypto?.subtle) return undefined;
+  const input = new TextEncoder().encode(JSON.stringify([task.id, worktreePathKey(task.deviceWorktreePath)]));
+  const bytes = await crypto.subtle.digest("SHA-256", input);
+  return Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, "0")).join("");
+}
 
 type SnapshotIdentity = Pick<DatabaseSnapshot, "id" | "sourceId" | "fingerprint" | "database" | "capturedAt">;
 
@@ -9,7 +32,7 @@ export function capturedComparison(
   before: SnapshotIdentity | undefined,
   after: SnapshotIdentity | undefined,
 ): Omit<TaskSchemaComparison, "headCommit" | "diffFingerprint"> | null {
-  if (!before || !after || before.id === after.id || before.id !== change.beforeSnapshotId
+  if (!before?.id || !after?.id || before.id === after.id || before.id !== change.beforeSnapshotId
     || after.id !== change.afterSnapshotId || !before.sourceId || before.sourceId !== after.sourceId
     || before.database.databaseType !== after.database.databaseType || before.database.name !== after.database.name
     || !(Date.parse(before.capturedAt) <= Date.parse(after.capturedAt))
@@ -30,7 +53,7 @@ export function schemaEvidenceStatus(
   after: SnapshotIdentity | undefined,
 ): "pending" | "review" | "attached" {
   if (!comparison) return "pending";
-  if (comparison.selectionChanged || !checkout || !comparison.diffFingerprint || checkout.fingerprint === "unavailable"
+  if (!comparison.headCommit || comparison.selectionChanged || !checkout || !comparison.diffFingerprint || checkout.fingerprint === "unavailable"
     || checkout.fingerprint !== comparison.diffFingerprint || checkout.headCommit !== comparison.headCommit
     || !matchesSchemaEvidence(comparison, before, after)) return "review";
   return "attached";
@@ -41,7 +64,8 @@ export function matchesSchemaEvidence(
   before: SnapshotIdentity | undefined,
   after: SnapshotIdentity | undefined,
 ): boolean {
-  return before?.sourceId === comparison.sourceId && before.id === comparison.beforeId
+  return !!capturedComparison({ beforeSnapshotId: comparison.beforeId, afterSnapshotId: comparison.afterId }, before, after)
+    && before?.sourceId === comparison.sourceId && before.id === comparison.beforeId
     && before.fingerprint === comparison.beforeFingerprint && after?.sourceId === comparison.sourceId
     && after.id === comparison.afterId && after.fingerprint === comparison.afterFingerprint;
 }

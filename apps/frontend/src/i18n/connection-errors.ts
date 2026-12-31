@@ -14,6 +14,7 @@ const messages = {
   "connectionReadOnlyLocked": "connectionSafety.readOnlyLockBlocked",
   "serverConnectionChanged": "serverConnection.changed",
   "tlsHandshake": "connectionErrors.tlsHandshake",
+  "mysqlLoginRequiresTls": "connectionErrors.unencryptedConnectionRejected",
   "unencryptedConnectionRejected": "connectionErrors.unencryptedConnectionRejected",
   "authenticationRejected": "connectionErrors.authenticationRejected",
   "databaseMissing": "connectionErrors.databaseMissing",

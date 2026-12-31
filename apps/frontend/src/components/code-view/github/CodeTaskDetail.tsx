@@ -19,6 +19,7 @@ import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platf
 import { ActionIcon } from "../../ActionIcon";
 import {
   buildTaskBriefPrompt,
+  taskModelEvidence,
   classifyAuthorAssociation,
   commentSelectionKey,
   defaultSelectedCommentKeys,
@@ -467,10 +468,10 @@ export function CodeTaskDetail({
               )}
             </div>
 
-            {existingLocalTask?.attachedEvidence?.modelMigrationMarkdown && (
+            {taskModelEvidence(existingLocalTask?.attachedEvidence) && (
               <details className="code-task-detail-section">
-                <summary>{existingLocalTask.attachedEvidence.modelSummaryLabel || t("activeTask.modelEvidenceAttached")}</summary>
-                <pre>{existingLocalTask.attachedEvidence.modelMigrationMarkdown}</pre>
+                <summary>{existingLocalTask?.attachedEvidence?.modelSummaryLabel || t("activeTask.modelEvidenceAttached")}</summary>
+                <pre>{taskModelEvidence(existingLocalTask?.attachedEvidence)}</pre>
               </details>
             )}
             {currentDetail && isRepoMatched && (

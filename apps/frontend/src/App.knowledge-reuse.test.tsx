@@ -16,7 +16,7 @@ vi.mock('./components/ConnectionPanel',()=>({ConnectionPanel:({onSnapshot}:{onSn
 vi.mock('./components/SchemaCanvas',()=>({SchemaCanvas:(props:SchemaCanvasProps)=><><button onClick={()=>props.onSelectTable(target)}>Select review table</button>
 <button onClick={()=>void props.onCreateLogicalRelationship?.(relation)}>Create relationship</button>
 <button onClick={()=>void props.onUpdateLogicalRelationship?.(relation)}>Update relationship</button>
-<button onClick={()=>void props.onDeleteLogicalRelationship?.('relation')}>Delete relationship</button></>}));
+<button onClick={()=>void props.onDeleteLogicalRelationship?.('relation', 1)}>Delete relationship</button></>}));
 it.each(['manual', 'domain-race', 'create', 'update', 'delete', 'delete-missing', 'git', 'git-settings-error', 'cloud', 'portable', 'history', 'semantics'] as const)('stops confirmed-note recall after %s mutation', async(kind)=>{
   if (kind === 'cloud') vi.stubEnv('VITE_ENABLE_TEAM_CLOUD_SYNC', 'true');
   localStorage.clear(); window.history.replaceState(null, '', '/'); const platform=getPlatform(); const key=target.key;

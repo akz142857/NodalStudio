@@ -274,6 +274,7 @@ impl From<&DatabaseSnapshot> for SnapshotSummary {
 #[derive(Debug, Clone)]
 pub struct LocalSnapshotStore {
     pool: SqlitePool,
+    review_cache: change_review::ReviewCache,
 }
 
 impl LocalSnapshotStore {
@@ -283,6 +284,7 @@ impl LocalSnapshotStore {
     /// closes the shared pool held by any clones of this store.
     pub async fn close(&self) {
         self.pool.close().await;
+        self.review_cache.clear();
     }
 
     /// Creates a consistent `SQLite` backup, including committed WAL contents.
@@ -469,12 +471,18 @@ impl LocalSnapshotStore {
     ) -> Result<Self, SnapshotStoreError> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .after_connect(|connection, _| {
+                Box::pin(change_review::initialize_connection(connection))
+            })
             .connect_with(options)
             .await?;
         if enable_wal {
             Self::enable_wal_if_supported(&pool).await;
         }
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            review_cache: change_review::ReviewCache::default(),
+        };
         if let Err(error) = store.initialize().await {
             store.close().await;
             return Err(error);
@@ -1580,7 +1588,76 @@ impl LocalSnapshotStore {
         deserialize_payloads(rows)
     }
 
-    /// Deletes a model-only relationship while enforcing data-source isolation.
+    // Take the writer lock before checking the scope. A concurrent capture
+    // must either commit first (and invalidate this edit) or wait for it.
+    async fn begin_relationship_write(
+        &self,
+        source_id: Uuid,
+        snapshot_id: Uuid,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let latest = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM schema_snapshots WHERE source_id = ? ORDER BY captured_at DESC LIMIT 1",
+        )
+        .bind(source_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if latest.as_deref() != Some(&snapshot_id.to_string()) {
+            return Err(SnapshotStoreError::ReviewConflict(
+                "The schema snapshot changed. Reopen the latest model to edit relationships."
+                    .into(),
+            ));
+        }
+        Ok(tx)
+    }
+
+    /// Write a validated relationship and its sync event together. Derived
+    /// status refreshes supply the previous record but do not emit a user edit.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale snapshots, concurrent changes and storage failures.
+    pub async fn save_current_logical_relationship(
+        &self,
+        snapshot_id: Uuid,
+        relationship: &LogicalRelationship,
+        previous: Option<&relationship_batches::VersionedLogicalRelationship>,
+        event: Option<&SyncQueueItem>,
+    ) -> Result<i64, SnapshotStoreError> {
+        let mut tx = self
+            .begin_relationship_write(relationship.source_id, snapshot_id)
+            .await?;
+        let stored = sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM logical_relationships WHERE source_id = ? AND id = ?",
+        )
+        .bind(relationship.source_id.to_string())
+        .bind(relationship.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current: Option<LogicalRelationship> =
+            stored.as_deref().map(serde_json::from_str).transpose()?;
+        let id = relationship.id.to_string();
+        let version =
+            relationship_batches::version_in(&mut tx, relationship.source_id, &id, true).await?;
+        if current.as_ref() != previous.map(|row| &row.relationship)
+            || previous.is_some_and(|row| row.edit_version != version)
+            || event.is_some_and(|e| e.source_id != relationship.source_id)
+        {
+            return Err(SnapshotStoreError::ReviewConflict(
+                "This relationship changed. Reload it before saving.".into(),
+            ));
+        }
+        Self::save_logical_relationship_in(&mut tx, relationship).await?;
+        if let Some(event) = event {
+            Self::enqueue_sync_in(&mut tx, event).await?;
+        }
+        let saved_version =
+            relationship_batches::version_in(&mut tx, relationship.source_id, &id, true).await?;
+        tx.commit().await?;
+        Ok(saved_version)
+    }
+
+    /// Deletes only the version the user reviewed in the confirmation dialog.
     ///
     /// # Errors
     ///
@@ -1589,16 +1666,39 @@ impl LocalSnapshotStore {
         &self,
         source_id: Uuid,
         relationship_id: Uuid,
+        snapshot_id: Uuid,
+        expected_version: i64,
+        event: &SyncQueueItem,
     ) -> Result<bool, SnapshotStoreError> {
-        Ok(
+        if event.source_id != source_id {
+            return Err(SnapshotStoreError::ReviewConflict(
+                "The relationship event belongs to another data source.".into(),
+            ));
+        }
+        let mut tx = self
+            .begin_relationship_write(source_id, snapshot_id)
+            .await?;
+        let id = relationship_id.to_string();
+        if relationship_batches::version_in(&mut tx, source_id, &id, true).await?
+            != expected_version
+        {
+            return Err(SnapshotStoreError::ReviewConflict(
+                "This relationship changed. Reload it before deleting.".into(),
+            ));
+        }
+        let deleted =
             sqlx::query("DELETE FROM logical_relationships WHERE source_id = ? AND id = ?")
                 .bind(source_id.to_string())
                 .bind(relationship_id.to_string())
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected()
-                > 0,
-        )
+                > 0;
+        if deleted {
+            Self::enqueue_sync_in(&mut tx, event).await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     /// Persists a dismissed inferred relationship candidate.
@@ -1609,7 +1709,11 @@ impl LocalSnapshotStore {
     pub async fn save_ignored_relationship_inference(
         &self,
         ignored: &IgnoredRelationshipInference,
+        snapshot_id: Uuid,
     ) -> Result<(), SnapshotStoreError> {
+        let mut tx = self
+            .begin_relationship_write(ignored.source_id, snapshot_id)
+            .await?;
         sqlx::query(
             r"
             INSERT INTO ignored_relationship_inferences (
@@ -1624,8 +1728,9 @@ impl LocalSnapshotStore {
         .bind(&ignored.relationship_key)
         .bind(ignored.ignored_at.to_rfc3339())
         .bind(serde_json::to_string(ignored)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1638,15 +1743,21 @@ impl LocalSnapshotStore {
         &self,
         source_id: Uuid,
         relationship_key: &str,
+        snapshot_id: Uuid,
     ) -> Result<bool, SnapshotStoreError> {
-        Ok(sqlx::query(
+        let mut tx = self
+            .begin_relationship_write(source_id, snapshot_id)
+            .await?;
+        let restored = sqlx::query(
             "DELETE FROM ignored_relationship_inferences WHERE source_id = ? AND relationship_key = ?",
         )
         .bind(source_id.to_string())
         .bind(relationship_key)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
-        .rows_affected() > 0)
+        .rows_affected() > 0;
+        tx.commit().await?;
+        Ok(restored)
     }
 
     /// Lists dismissed inferred relationship candidates for a data source.
@@ -4378,11 +4489,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn persists_and_isolates_logical_relationships() {
-        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let source_id = Uuid::new_v4();
-        let other_source = Uuid::new_v4();
+    fn relationship_fixture(source_id: Uuid) -> (LogicalRelationship, SyncQueueItem) {
         let now = Utc::now();
         let relationship = LogicalRelationship {
             id: Uuid::new_v4(),
@@ -4402,8 +4509,50 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
+        let event = SyncQueueItem {
+            id: Uuid::new_v4(),
+            source_id,
+            event_kind: "logical_relationship.save".into(),
+            idempotency_key: "save".into(),
+            payload: serde_json::to_value(&relationship).unwrap(),
+            base_version: 0,
+            attempts: 0,
+            state: "pending".into(),
+            created_at: now.to_rfc3339(),
+        };
+        (relationship, event)
+    }
+
+    #[tokio::test]
+    async fn persists_and_isolates_logical_relationships() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_id = Uuid::new_v4();
+        let other_source = Uuid::new_v4();
+        let mut old = snapshot(source_id, "previous");
+        let current = snapshot(source_id, "current");
+        old.captured_at = current.captured_at - chrono::TimeDelta::seconds(1);
+        let other = snapshot(other_source, "other");
+        for model in [&old, &current, &other] {
+            store.save_snapshot(model).await.unwrap();
+        }
+        let (relationship, event) = relationship_fixture(source_id);
+        for invalid in [old.id, other.id, Uuid::new_v4()] {
+            assert!(matches!(
+                store
+                    .save_current_logical_relationship(invalid, &relationship, None, Some(&event))
+                    .await,
+                Err(SnapshotStoreError::ReviewConflict(_))
+            ));
+        }
+        assert!(
+            store
+                .list_logical_relationships(source_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store
-            .save_logical_relationship(&relationship)
+            .save_current_logical_relationship(current.id, &relationship, None, Some(&event))
             .await
             .unwrap();
         let stored = store.list_logical_relationships(source_id).await.unwrap();
@@ -4419,18 +4568,286 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let deleted = SyncQueueItem {
+            id: Uuid::new_v4(),
+            event_kind: "logical_relationship.delete".into(),
+            idempotency_key: "delete".into(),
+            payload: serde_json::json!({ "relationshipId": relationship.id }),
+            ..event.clone()
+        };
+        let original = &store
+            .list_versioned_logical_relationships(source_id)
+            .await
+            .unwrap()[0];
+        let mut edit = relationship.clone();
+        edit.name = "new".into();
+        assert!(
+            store
+                .save_current_logical_relationship(old.id, &edit, Some(original), Some(&event))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_logical_relationship(
+                    source_id,
+                    relationship.id,
+                    old.id,
+                    original.edit_version,
+                    &deleted
+                )
+                .await
+                .is_err()
+        );
         assert!(
             !store
-                .delete_logical_relationship(other_source, relationship.id)
+                .delete_logical_relationship(
+                    other_source,
+                    relationship.id,
+                    other.id,
+                    0,
+                    &SyncQueueItem {
+                        source_id: other_source,
+                        ..deleted.clone()
+                    }
+                )
                 .await
                 .unwrap()
         );
+        assert_eq!(
+            store.list_logical_relationships(source_id).await.unwrap(),
+            vec![relationship.clone()]
+        );
+    }
 
+    #[tokio::test]
+    async fn a_pending_relationship_delete_cannot_discard_a_later_same_snapshot_edit() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = Uuid::new_v4();
+        let current = snapshot(source, "current");
+        store.save_snapshot(&current).await.unwrap();
+        let (original, event) = relationship_fixture(source);
+        store.save_logical_relationship(&original).await.unwrap();
+        let opened = &store
+            .list_versioned_logical_relationships(source)
+            .await
+            .unwrap()[0];
+        let mut edited = original.clone();
+        edited.name = "Another window".into();
+        store.save_logical_relationship(&edited).await.unwrap();
+        let deleted = SyncQueueItem {
+            event_kind: "logical_relationship.delete".into(),
+            payload: serde_json::json!({ "relationshipId": original.id }),
+            ..event
+        };
+        assert!(matches!(
+            store
+                .delete_logical_relationship(
+                    source,
+                    original.id,
+                    current.id,
+                    opened.edit_version,
+                    &deleted
+                )
+                .await,
+            Err(SnapshotStoreError::ReviewConflict(_))
+        ));
+        assert_eq!(
+            store.list_logical_relationships(source).await.unwrap(),
+            vec![edited.clone()]
+        );
+        // The exact same bytes returning later must not revalidate an old dialog.
+        store.save_logical_relationship(&original).await.unwrap();
         assert!(
             store
-                .delete_logical_relationship(source_id, relationship.id)
+                .save_current_logical_relationship(current.id, &edited, Some(opened), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_logical_relationship(
+                    source,
+                    original.id,
+                    current.id,
+                    opened.edit_version,
+                    &deleted
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_queue")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let latest = &store
+            .list_versioned_logical_relationships(source)
+            .await
+            .unwrap()[0];
+        assert!(latest.edit_version > opened.edit_version);
+        assert!(
+            store
+                .delete_logical_relationship(
+                    source,
+                    original.id,
+                    current.id,
+                    latest.edit_version,
+                    &deleted
+                )
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn relationship_update_and_delete_on_two_connections_commit_exactly_one_intent() {
+        let path = std::env::temp_dir().join(format!("nodal-edit-{}.sqlite", Uuid::new_v4()));
+        let writer = LocalSnapshotStore::open_path(&path).await.unwrap();
+        let remover = LocalSnapshotStore::open_path(&path).await.unwrap();
+        let source = Uuid::new_v4();
+        let model = snapshot(source, "current");
+        writer.save_snapshot(&model).await.unwrap();
+        let (original, event) = relationship_fixture(source);
+        writer.save_logical_relationship(&original).await.unwrap();
+        let read = &writer
+            .list_versioned_logical_relationships(source)
+            .await
+            .unwrap()[0];
+        let observed = &remover
+            .list_versioned_logical_relationships(source)
+            .await
+            .unwrap()[0];
+        let mut edit = original.clone();
+        edit.name = "Edited".into();
+        let update = SyncQueueItem {
+            payload: serde_json::to_value(&edit).unwrap(),
+            ..event
+        };
+        let delete = SyncQueueItem {
+            id: Uuid::new_v4(),
+            event_kind: "logical_relationship.delete".into(),
+            idempotency_key: "delete".into(),
+            payload: serde_json::json!({ "relationshipId": original.id }),
+            ..update.clone()
+        };
+        let (saved, deleted) = tokio::join!(
+            writer.save_current_logical_relationship(model.id, &edit, Some(read), Some(&update)),
+            remover.delete_logical_relationship(
+                source,
+                original.id,
+                model.id,
+                observed.edit_version,
+                &delete
+            ),
+        );
+        let rows = writer
+            .list_versioned_logical_relationships(source)
+            .await
+            .unwrap();
+        let expected_kind = match (saved, deleted) {
+            (Ok(version), Err(SnapshotStoreError::ReviewConflict(_))) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].relationship, edit);
+                assert_eq!(rows[0].edit_version, version);
+                update.event_kind
+            }
+            (Err(SnapshotStoreError::ReviewConflict(_)), Ok(true)) => {
+                assert!(rows.is_empty());
+                delete.event_kind
+            }
+            other => panic!("exactly one operation must commit: {other:?}"),
+        };
+        let events: Vec<String> = sqlx::query_scalar("SELECT event_kind FROM sync_queue")
+            .fetch_all(&writer.pool)
+            .await
+            .unwrap();
+        assert_eq!(events, [expected_kind]);
+        writer.pool.close().await;
+        remover.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn logical_relationship_sync_failure_rolls_back_and_late_status_cannot_resurrect() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_id = Uuid::new_v4();
+        let current = snapshot(source_id, "current");
+        store.save_snapshot(&current).await.unwrap();
+        let (relationship, event) = relationship_fixture(source_id);
+        store
+            .save_current_logical_relationship(current.id, &relationship, None, Some(&event))
+            .await
+            .unwrap();
+        let deleted = SyncQueueItem {
+            id: Uuid::new_v4(),
+            event_kind: "logical_relationship.delete".into(),
+            idempotency_key: "delete".into(),
+            payload: serde_json::json!({ "relationshipId": relationship.id }),
+            ..event
+        };
+        let original = &store
+            .list_versioned_logical_relationships(source_id)
+            .await
+            .unwrap()[0];
+        let mut edit = relationship.clone();
+        edit.status = schema_model::LogicalRelationshipStatus::Orphaned;
+        sqlx::query("CREATE TRIGGER reject_relationship_sync BEFORE INSERT ON sync_queue BEGIN SELECT RAISE(ABORT,'fixture failure'); END")
+            .execute(&store.pool).await.unwrap();
+        assert!(
+            store
+                .delete_logical_relationship(
+                    source_id,
+                    relationship.id,
+                    current.id,
+                    original.edit_version,
+                    &deleted
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.list_logical_relationships(source_id).await.unwrap(),
+            vec![relationship.clone()]
+        );
+        sqlx::query("DROP TRIGGER reject_relationship_sync")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .delete_logical_relationship(
+                    source_id,
+                    relationship.id,
+                    current.id,
+                    original.edit_version,
+                    &deleted
+                )
+                .await
+                .unwrap()
+        );
+        // A delayed derived status refresh must not resurrect a deleted relationship.
+        assert!(
+            store
+                .save_current_logical_relationship(current.id, &edit, Some(original), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .list_logical_relationships(source_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_queue")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            2
         );
     }
 
@@ -4439,13 +4856,23 @@ mod tests {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let source_id = Uuid::new_v4();
         let other_source = Uuid::new_v4();
+        let current = snapshot(source_id, "current");
+        let other = snapshot(other_source, "other");
+        store.save_snapshot(&current).await.unwrap();
+        store.save_snapshot(&other).await.unwrap();
         let ignored = IgnoredRelationshipInference {
             source_id,
             relationship_key: "public.orders[user_id]->public.users[id]".into(),
             ignored_at: Utc::now(),
         };
+        assert!(
+            store
+                .save_ignored_relationship_inference(&ignored, other.id)
+                .await
+                .is_err()
+        );
         store
-            .save_ignored_relationship_inference(&ignored)
+            .save_ignored_relationship_inference(&ignored, current.id)
             .await
             .unwrap();
         assert_eq!(
@@ -4460,24 +4887,30 @@ mod tests {
             ..ignored.clone()
         };
         store
-            .save_ignored_relationship_inference(&rule)
+            .save_ignored_relationship_inference(&rule, current.id)
             .await
             .unwrap();
         assert!(
+            store
+                .restore_relationship_inference(source_id, &ignored.relationship_key, other.id)
+                .await
+                .is_err()
+        );
+        assert!(
             !store
-                .restore_relationship_inference(other_source, &ignored.relationship_key)
+                .restore_relationship_inference(other_source, &ignored.relationship_key, other.id)
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .restore_relationship_inference(source_id, &ignored.relationship_key)
+                .restore_relationship_inference(source_id, &ignored.relationship_key, current.id)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .restore_relationship_inference(source_id, &ignored.relationship_key)
+                .restore_relationship_inference(source_id, &ignored.relationship_key, current.id)
                 .await
                 .unwrap()
         );
@@ -4490,7 +4923,7 @@ mod tests {
         );
         assert!(
             store
-                .restore_relationship_inference(source_id, &rule.relationship_key)
+                .restore_relationship_inference(source_id, &rule.relationship_key, current.id)
                 .await
                 .unwrap()
         );

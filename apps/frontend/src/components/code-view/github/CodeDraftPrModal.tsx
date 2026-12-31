@@ -1,9 +1,10 @@
 import { DialogGrip } from "../../../design-system/DialogGrip";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getPlatform } from "../../../platform";
 import { computeWorkspaceDiffFingerprint } from "../../../platform/agent-cli-driver";
 import { getAgentPipelineHandoff, type PipelineDraftPrProof } from "../../../platform/agent-pipeline";
-import { schemaEvidenceStatus } from "../../agents/task-evidence";
+import { evidenceTaskSession } from "../../agents/task-evidence";
+import { currentPublicationEvidence, shareableModel, verifiedMigration } from "../../github/publication-evidence";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -21,7 +22,7 @@ import {
 import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import { composeDraftPrBody } from "../../github/github-evidence";
-import { listAgentRuns, saveAgentTask } from "../agents/agent-storage";
+import { listAgentRuns, listAgentTasks, saveAgentTask } from "../agents/agent-storage";
 import type { AgentTaskRecord, GitHubExternalRef } from "../agents/agent-types";
 import "./code-tasks.css";
 
@@ -49,8 +50,17 @@ export interface CodeDraftPrModalProps {
   onOpenExternalUrl?: (url: string) => void;
 }
 
-export function CodeDraftPrModal({
+export function CodeDraftPrModal(props: CodeDraftPrModalProps) {
+  const { host, owner, repo, task, detail, projectId, accountId } = props;
+  const scope = JSON.stringify([projectId, props.repoKey, host, owner, repo, accountId, props.remoteName,
+    props.defaultHeadBranch, props.defaultBaseBranch, props.pipelineProof?.headSha, detail?.item.kind, detail?.item.number,
+    detail?.item.baseSha, detail?.item.headSha, task && evidenceTaskSession(task)]);
+  return <DraftSession key={scope} {...props} />;
+}
+
+function DraftSession({
   projectId,
+  repoKey,
   owner,
   repo,
   host,
@@ -119,7 +129,7 @@ export function CodeDraftPrModal({
       computeWorkspaceDiffFingerprint(task.deviceWorktreePath).catch(() => undefined),
       comparison ? platform.getSnapshot(comparison.beforeId).catch(() => undefined) : undefined,
       comparison ? platform.getSnapshot(comparison.afterId).catch(() => undefined) : undefined,
-    ]).then(([runs, checkout, before, after]) => {
+    ]).then(async ([runs, checkout, before, after]) => {
       if (!active) return;
       const latest = runs.filter(run => run.taskId === task.id && run.testEvidence)
         .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
@@ -131,7 +141,8 @@ export function CodeDraftPrModal({
           test = latest.testEvidence.passed ? "pass" : "fail";
         }
       }
-      setProof({ task, test, staleSchema: schemaEvidenceStatus(comparison, checkout, before, after) === "review" });
+      const staleSchema = !await verifiedMigration(platform, task, checkout, before, after);
+      if (active) setProof({ task, test, staleSchema });
     });
     return () => { active = false; };
   }, [task]);
@@ -142,6 +153,22 @@ export function CodeDraftPrModal({
   const localTestSummary = test && test !== "stale" && !headChanged
     ? `${t("taskEvidence.worktree")} · ${t("taskEvidence.tests")} · ${t(`taskEvidence.${test}`)}`
     : null;
+  const wrongRepo = task?.externalRef
+    ? task.externalRef.host.toLowerCase() !== host.toLowerCase() || task.externalRef.owner.toLowerCase() !== owner.toLowerCase()
+      || task.externalRef.repo.toLowerCase() !== repo.toLowerCase()
+    : task && task.repoKey !== repoKey;
+  const pr = task?.externalRef?.kind === "pr" ? task.externalRef : null;
+  const mismatchedPr = pr && (!pr.headSha || pr.headSha !== attachedEvidence?.schemaComparison?.headCommit
+    || (detail?.item.kind === "pr" && (detail.item.number !== pr.number || detail.item.baseSha !== pr.baseSha
+      || detail.item.headSha !== pr.headSha)));
+  const mismatchedPipeline = pipelineProof && pipelineProof.headSha !== attachedEvidence?.schemaComparison?.headCommit;
+  const wrongTarget = wrongRepo || mismatchedPr || mismatchedPipeline || headChanged || baseBranch.trim() !== (defaultBaseBranch ?? detail?.item.baseRef ?? "main").trim();
+  const schemaUnverified = Boolean((attachedEvidence?.modelMigrationMarkdown || attachedEvidence?.schemaComparison)
+    && (!attachedEvidence?.schemaComparison || !current || current.staleSchema || wrongTarget));
+  const selection = task && !wrongRepo ? shareableModel(task, !schemaUnverified) : null;
+  const [editedEvidence, setEditedEvidence] = useState<typeof selection>(null);
+  const included = bodyEdited ? editedEvidence : selection;
+  const evidenceHead = included?.migration ? attachedEvidence?.schemaComparison?.headCommit : null;
   const [editedBody, setBody] = useState("");
   const body = bodyEdited ? editedBody : composeDraftPrBody({
     template: templateInfo?.content ?? null,
@@ -152,10 +179,10 @@ export function CodeDraftPrModal({
     testSummary: pipelineProof?.testsPassed ? t("agentPipeline.configuredTestsPassed") : attachedEvidence?.testSummary ?? localTestSummary,
     unverifiedItems: [
       ...(attachedEvidence?.unverifiedItems ?? []),
-      ...(attachedEvidence?.schemaComparison && (!current || current.staleSchema || headChanged) ? [t("taskEvidence.review")] : []),
+      ...(schemaUnverified ? [t("modelEvidence.unverified")] : []),
       ...(test && (test === "stale" || headChanged) ? [t("taskEvidence.staleTest")] : []),
     ],
-    modelEvidenceMarkdown: attachedEvidence?.modelMigrationMarkdown ?? null,
+    modelEvidenceMarkdown: selection?.markdown,
   });
   const [copiedPushCmd, setCopiedPushCmd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -165,7 +192,7 @@ export function CodeDraftPrModal({
 
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -252,6 +279,16 @@ export function CodeDraftPrModal({
     }
   };
 
+  // Editing the body freezes its text. Check even when the comparison was
+  // valid on opening, since selection, checkout or retention may have changed.
+  const confirmSchemaEvidence = async () => {
+    if (!included) return;
+    if (!task || wrongRepo || (included.migration && schemaUnverified)
+      || !await currentPublicationEvidence(task, included)) {
+      throw new Error(t("modelEvidence.unverified"));
+    }
+  };
+
   const handleSubmit = async () => {
     if (
       publishedResult ||
@@ -270,10 +307,15 @@ export function CodeDraftPrModal({
     setTaskSaveWarning(null);
     try {
       await confirmPipelineProof();
+      await confirmSchemaEvidence();
+      if (!mountedRef.current) return;
       if (pushBeforeCreate && !sandboxPushRequired) {
         try {
           if (pipelineProof) {
             await codeReviewGitPushBranch(projectId, pushRemote, localBranch, false, pipelineProof.headSha);
+          } else if (evidenceHead) {
+            const pushed = await codeReviewGitPushBranch(projectId, pushRemote, localBranch, false, evidenceHead);
+            if (pushed.headSha !== evidenceHead) throw new Error(t("modelEvidence.unverified"));
           } else {
             await codeReviewGitPushBranch(projectId, pushRemote, localBranch, true);
           }
@@ -294,7 +336,11 @@ export function CodeDraftPrModal({
         }
       }
 
-      if (pipelineProof && pushBeforeCreate && !sandboxPushRequired) await confirmPipelineProof();
+      if (pushBeforeCreate && !sandboxPushRequired) {
+        await confirmPipelineProof();
+        await confirmSchemaEvidence();
+      }
+      if (!mountedRef.current) return;
       const result = await githubCreateDraftPr({
         host,
         owner,
@@ -344,8 +390,15 @@ export function CodeDraftPrModal({
           externalRef: nextExternalRef,
         };
         try {
-          updatedTask = await saveAgentTask(updatedTask);
+          // Preserve any attachments saved while GitHub was processing the PR.
+          const latest = (await listAgentTasks(task.repoKey)).find(item => item.id === task.id);
+          if (latest && evidenceTaskSession(latest) !== evidenceTaskSession(task)) throw new Error("Task changed");
+          if (!latest && (task.attachedEvidence?.schemaComparison || task.attachedEvidence?.modelPreflightBinding)) {
+            throw new Error("Task removed");
+          }
+          updatedTask = await saveAgentTask({ ...(latest ?? updatedTask), externalRef: nextExternalRef });
         } catch {
+          updatedTask = null;
           if (mountedRef.current) {
             setTaskSaveWarning(t("codeReview.tasks.draftPrTaskSaveWarning", { number: result.number }));
           }
@@ -356,6 +409,8 @@ export function CodeDraftPrModal({
         setPublishedResult(result);
         if (pipelineProof && result.headSha !== pipelineProof.headSha) {
           setTaskSaveWarning(t("agentPipeline.publishHeadChanged"));
+        } else if (evidenceHead && result.headSha !== evidenceHead) {
+          setTaskSaveWarning(t("modelEvidence.unverified"));
         }
         onPublished(result, updatedTask);
       }
@@ -553,6 +608,7 @@ export function CodeDraftPrModal({
             value={body}
             disabled={submitting}
             onChange={(event) => {
+              if (!bodyEdited) setEditedEvidence(selection);
               setBodyEdited(true);
               setBody(event.target.value);
             }}

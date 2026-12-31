@@ -6,7 +6,7 @@ import { defaultAppSettings, type SaveLogicalRelationshipInput, type LogicalRela
 import { reportSnapshot, reportSemantics } from "./schema-report-fixture";
 import "../styles.css";
 
-const relation: LogicalRelationship = { ...reportSemantics.logicalRelationships[0], name: "orders_profile_identity_id_orders_tenant_id", origin: "manual", cardinality: "manyToOne", note: null, evidence: [] };
+const relation: LogicalRelationship = { ...reportSemantics.logicalRelationships[0], editVersion: 1, name: "orders_profile_identity_id_orders_tenant_id", origin: "manual", cardinality: "manyToOne", note: null, evidence: [] };
 export function Preview() {
   const [theme, setTheme] = useState("light");
   const [relationships, setRelationships] = useState([relation]);

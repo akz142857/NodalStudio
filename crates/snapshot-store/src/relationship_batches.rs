@@ -86,6 +86,16 @@ struct StoredBatch {
     request_digest: String,
     changes: Vec<StoredChange>,
 }
+/// The local row version is an edit precondition. Never persist it in a
+/// relationship payload or include it in sync, backup or model fingerprints.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionedLogicalRelationship {
+    #[serde(flatten)]
+    pub relationship: LogicalRelationship,
+    pub edit_version: i64,
+}
+
 struct Model {
     snapshot: DatabaseSnapshot,
     relationships: Vec<LogicalRelationship>,
@@ -116,6 +126,35 @@ impl LocalSnapshotStore {
         Ok(())
     }
 
+    /// Read each relationship and the version observed by the editor together.
+    /// Existing rows from before version tracking start at zero.
+    ///
+    /// # Errors
+    /// Returns storage or decoding errors.
+    pub async fn list_versioned_logical_relationships(
+        &self,
+        source: Uuid,
+    ) -> Result<Vec<VersionedLogicalRelationship>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT r.payload_json, COALESCE(v.version, 0)
+             FROM logical_relationships r
+             LEFT JOIN relationship_review_versions v
+                ON v.source_id = r.source_id AND v.item_key = 'logical:' || r.id
+             WHERE r.source_id = ? ORDER BY r.updated_at DESC",
+        )
+        .bind(source.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(raw, edit_version)| {
+                Ok(VersionedLogicalRelationship {
+                    relationship: serde_json::from_str(&raw)?,
+                    edit_version,
+                })
+            })
+            .collect()
+    }
+
     /// Check the whole selection against one consistent local model.
     /// # Errors
     /// Rejects stale snapshots, invalid selections, or storage errors.
@@ -134,7 +173,9 @@ impl LocalSnapshotStore {
     /// # Errors
     /// Rejects changed evidence, risky mappings, reused operation ids, and database failures.
     pub async fn apply_relationship_batch(&self, input: &ApplyReviewBatch) -> Result<ReviewBatch> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self
+            .begin_relationship_write(input.request.source_id, input.request.snapshot_id)
+            .await?;
         let request_digest = digest(input);
         if let Some(stored) = batch_in(&mut tx, input.request.source_id, input.batch_id).await? {
             if stored.request_digest != request_digest {
@@ -231,8 +272,13 @@ impl LocalSnapshotStore {
     /// Undo only unchanged items. A later edit or delete/recreate is never overwritten.
     /// # Errors
     /// Rejects missing batches or database failures; all applicable reversals are atomic.
-    pub async fn undo_relationship_batch(&self, source: Uuid, id: Uuid) -> Result<ReviewBatch> {
-        let mut tx = self.pool.begin().await?;
+    pub async fn undo_relationship_batch(
+        &self,
+        source: Uuid,
+        id: Uuid,
+        snapshot_id: Uuid,
+    ) -> Result<ReviewBatch> {
+        let mut tx = self.begin_relationship_write(source, snapshot_id).await?;
         let mut batch = batch_in(&mut tx, source, id)
             .await?
             .ok_or_else(|| conflict("This review batch is unavailable for this data source."))?;
@@ -621,7 +667,7 @@ async fn save_batch(tx: &mut Transaction<'_, Sqlite>, batch: &StoredBatch) -> Re
     }
     Ok(())
 }
-async fn version_in(
+pub(super) async fn version_in(
     tx: &mut Transaction<'_, Sqlite>,
     source: Uuid,
     id: &str,
@@ -647,37 +693,36 @@ async fn write_item(
     value: Option<&Value>,
     operation: &str,
 ) -> Result<()> {
-    let (kind, payload) = if logical {
+    if !logical {
+        // Ignore/restore are local preferences, including in a batch or undo.
+        // The team bundle has no field for these keys.
         if let Some(value) = value {
-            let relationship: LogicalRelationship = serde_json::from_value(value.clone())?;
-            sqlx::query("INSERT INTO logical_relationships(id,source_id,relationship_key,status,updated_at,payload_json) VALUES(?,?,?,?,?,?)")
-                .bind(id).bind(source.to_string()).bind(relationship.relationship_key()).bind("active").bind(relationship.updated_at.to_rfc3339()).bind(serde_json::to_string(value)?).execute(&mut **tx).await?;
-            ("logical_relationship.save", value.clone())
+            let ignored: IgnoredRelationshipInference = serde_json::from_value(value.clone())?;
+            sqlx::query("INSERT INTO ignored_relationship_inferences(source_id,relationship_key,ignored_at,payload_json) VALUES(?,?,?,?)")
+                .bind(source.to_string()).bind(id).bind(ignored.ignored_at.to_rfc3339()).bind(serde_json::to_string(value)?).execute(&mut **tx).await?;
         } else {
-            sqlx::query("DELETE FROM logical_relationships WHERE source_id=? AND id=?")
-                .bind(source.to_string())
-                .bind(id)
-                .execute(&mut **tx)
-                .await?;
-            ("logical_relationship.delete", json!({"relationshipId":id}))
+            sqlx::query(
+                "DELETE FROM ignored_relationship_inferences WHERE source_id=? AND relationship_key=?",
+            )
+            .bind(source.to_string())
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         }
-    } else if let Some(value) = value {
-        let ignored: IgnoredRelationshipInference = serde_json::from_value(value.clone())?;
-        sqlx::query("INSERT INTO ignored_relationship_inferences(source_id,relationship_key,ignored_at,payload_json) VALUES(?,?,?,?)")
-            .bind(source.to_string()).bind(id).bind(ignored.ignored_at.to_rfc3339()).bind(serde_json::to_string(value)?).execute(&mut **tx).await?;
-        ("logical_relationship.ignore_inference", value.clone())
+        return Ok(());
+    }
+    let (kind, payload) = if let Some(value) = value {
+        let relationship: LogicalRelationship = serde_json::from_value(value.clone())?;
+        sqlx::query("INSERT INTO logical_relationships(id,source_id,relationship_key,status,updated_at,payload_json) VALUES(?,?,?,?,?,?)")
+            .bind(id).bind(source.to_string()).bind(relationship.relationship_key()).bind("active").bind(relationship.updated_at.to_rfc3339()).bind(serde_json::to_string(value)?).execute(&mut **tx).await?;
+        ("logical_relationship.save", value.clone())
     } else {
-        sqlx::query(
-            "DELETE FROM ignored_relationship_inferences WHERE source_id=? AND relationship_key=?",
-        )
-        .bind(source.to_string())
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-        (
-            "logical_relationship.restore_inference",
-            json!({"sourceId":source,"relationshipKey":id}),
-        )
+        sqlx::query("DELETE FROM logical_relationships WHERE source_id=? AND id=?")
+            .bind(source.to_string())
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        ("logical_relationship.delete", json!({"relationshipId":id}))
     };
     sqlx::query("INSERT INTO sync_queue(id,source_id,event_kind,idempotency_key,payload_json,base_version,attempts,state,created_at) VALUES(?,?,?,?,?,0,0,'pending',?)")
         .bind(Uuid::new_v4().to_string()).bind(source.to_string()).bind(kind).bind(format!("review:{operation}:{kind}:{id}")).bind(serde_json::to_string(&payload)?).bind(Utc::now().to_rfc3339()).execute(&mut **tx).await?;
@@ -784,6 +829,137 @@ mod tests {
         (store, snapshot)
     }
 
+    // Exhaust all histories of three local actions per initial operation.
+    // Even a rewrite of identical bytes changes the user's intent. An absent
+    // restore, however, is a no-op and must not consume the right to undo.
+    #[tokio::test]
+    async fn local_batch_undo_matches_all_short_edit_histories() {
+        for action in [ReviewAction::Ignore, ReviewAction::Restore] {
+            for trace in 0..27 {
+                let (store, snapshot) = setup().await;
+                let source = snapshot.source_id;
+                let mut request = request(&snapshot, action);
+                request.entries.truncate(1);
+                let mut ignored = IgnoredRelationshipInference {
+                    source_id: source,
+                    relationship_key: request.entries[0].key.clone(),
+                    ignored_at: Utc::now(),
+                };
+                let before = action == ReviewAction::Restore;
+                if before {
+                    store
+                        .save_ignored_relationship_inference(&ignored, snapshot.id)
+                        .await
+                        .unwrap();
+                }
+                let approval = input(&store, request).await;
+                let batch = store.apply_relationship_batch(&approval).await.unwrap();
+                if !before {
+                    ignored = store
+                        .list_ignored_relationship_inferences(source)
+                        .await
+                        .unwrap()
+                        .remove(0);
+                }
+                let mut present = !before;
+                let mut intervened = false;
+                for divisor in [1, 3, 9] {
+                    match (trace / divisor) % 3 {
+                        0 => {}
+                        1 => {
+                            store
+                                .save_ignored_relationship_inference(&ignored, snapshot.id)
+                                .await
+                                .unwrap();
+                            intervened = true;
+                            present = true;
+                        }
+                        _ => {
+                            let removed = store
+                                .restore_relationship_inference(
+                                    source,
+                                    &ignored.relationship_key,
+                                    snapshot.id,
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(removed, present);
+                            intervened |= present;
+                            present = false;
+                        }
+                    }
+                }
+                let label = format!("{action:?} trace {trace}");
+                let undo = store
+                    .undo_relationship_batch(source, batch.id, snapshot.id)
+                    .await
+                    .unwrap();
+                assert_eq!(!undo.skipped_keys.is_empty(), intervened, "{label}");
+                let again = store
+                    .undo_relationship_batch(source, batch.id, snapshot.id)
+                    .await
+                    .unwrap();
+                assert_eq!(again.undone_at, undo.undone_at, "{label}");
+                let replay = store.apply_relationship_batch(&approval).await.unwrap();
+                assert_eq!(replay.undone_at, undo.undone_at, "{label}");
+                let rows = store
+                    .list_ignored_relationship_inferences(source)
+                    .await
+                    .unwrap();
+                let expected = if intervened { present } else { before };
+                assert_eq!(!rows.is_empty(), expected, "{label}");
+                let pending = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_queue")
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    pending, 0,
+                    "local preferences must not be uploaded: {label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_change_rejects_pending_batch_and_undo_without_mutations() {
+        let (store, snapshot) = setup().await;
+        let approved = input(&store, request(&snapshot, ReviewAction::Ignore)).await;
+        let batch = store.apply_relationship_batch(&approved).await.unwrap();
+        let restore = input(&store, request(&snapshot, ReviewAction::Restore)).await;
+        let mut newer = snapshot.clone();
+        newer.id = Uuid::new_v4();
+        newer.captured_at += chrono::TimeDelta::seconds(1);
+        newer.database.name = "next".into();
+        newer.canonicalize().unwrap();
+        assert!(store.save_snapshot(&newer).await.unwrap());
+        assert!(store.apply_relationship_batch(&restore).await.is_err());
+        assert!(
+            store
+                .undo_relationship_batch(snapshot.source_id, batch.id, snapshot.id)
+                .await
+                .is_err()
+        );
+        let batches = store
+            .list_relationship_batches(snapshot.source_id)
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].id, batch.id);
+        assert!(batches[0].undone_at.is_none());
+        assert_eq!(
+            store
+                .list_ignored_relationship_inferences(snapshot.source_id)
+                .await
+                .unwrap()
+                .len(),
+            batch.keys.len()
+        );
+        store
+            .undo_relationship_batch(snapshot.source_id, batch.id, newer.id)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn confirms_only_safe_subset_idempotently_and_undo_preserves_later_edits() {
         let (store, snapshot) = setup().await;
@@ -827,10 +1003,23 @@ mod tests {
             .await
             .unwrap();
         let undone = store
-            .undo_relationship_batch(snapshot.source_id, batch.id)
+            .undo_relationship_batch(snapshot.source_id, batch.id, snapshot.id)
             .await
             .unwrap();
         assert_eq!(undone.skipped_keys.len(), 1);
+        let events: Vec<String> =
+            sqlx::query_scalar("SELECT event_kind FROM sync_queue ORDER BY event_kind")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            events,
+            [
+                "logical_relationship.delete",
+                "logical_relationship.save",
+                "logical_relationship.save"
+            ]
+        );
         assert_eq!(
             store
                 .list_logical_relationships(snapshot.source_id)
@@ -840,7 +1029,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .undo_relationship_batch(snapshot.source_id, batch.id)
+                .undo_relationship_batch(snapshot.source_id, batch.id, snapshot.id)
                 .await
                 .unwrap()
                 .skipped_keys,
@@ -848,7 +1037,7 @@ mod tests {
         );
         assert!(
             store
-                .undo_relationship_batch(Uuid::new_v4(), batch.id)
+                .undo_relationship_batch(Uuid::new_v4(), batch.id, snapshot.id)
                 .await
                 .is_err()
         );
@@ -858,11 +1047,14 @@ mod tests {
         let (store, snapshot) = setup().await;
         let input = input(&store, request(&snapshot, ReviewAction::Ignore)).await;
         store
-            .save_ignored_relationship_inference(&IgnoredRelationshipInference {
-                source_id: snapshot.source_id,
-                relationship_key: "unrelated".into(),
-                ignored_at: Utc::now(),
-            })
+            .save_ignored_relationship_inference(
+                &IgnoredRelationshipInference {
+                    source_id: snapshot.source_id,
+                    relationship_key: "unrelated".into(),
+                    ignored_at: Utc::now(),
+                },
+                snapshot.id,
+            )
             .await
             .unwrap();
         assert!(store.apply_relationship_batch(&input).await.is_err());
@@ -934,7 +1126,7 @@ mod tests {
         sqlx::query("CREATE TRIGGER reject_review_undo BEFORE INSERT ON sync_queue BEGIN SELECT RAISE(ABORT,'fixture undo failure'); END").execute(&store.pool).await.unwrap();
         assert!(
             store
-                .undo_relationship_batch(snapshot.source_id, batch.id)
+                .undo_relationship_batch(snapshot.source_id, batch.id, snapshot.id)
                 .await
                 .is_err()
         );
@@ -993,19 +1185,22 @@ mod tests {
         // An ignore followed by an individual restore looks absent again but is a later decision.
         let key = restored.keys[0].clone();
         store
-            .save_ignored_relationship_inference(&IgnoredRelationshipInference {
-                source_id: snapshot.source_id,
-                relationship_key: key.clone(),
-                ignored_at: Utc::now(),
-            })
+            .save_ignored_relationship_inference(
+                &IgnoredRelationshipInference {
+                    source_id: snapshot.source_id,
+                    relationship_key: key.clone(),
+                    ignored_at: Utc::now(),
+                },
+                snapshot.id,
+            )
             .await
             .unwrap();
         store
-            .restore_relationship_inference(snapshot.source_id, &key)
+            .restore_relationship_inference(snapshot.source_id, &key, snapshot.id)
             .await
             .unwrap();
         let result = store
-            .undo_relationship_batch(snapshot.source_id, restored.id)
+            .undo_relationship_batch(snapshot.source_id, restored.id, snapshot.id)
             .await
             .unwrap();
         assert_eq!(result.skipped_keys, vec![key]);

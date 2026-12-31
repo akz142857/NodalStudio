@@ -157,6 +157,38 @@ describe("ActiveTaskBar & ActiveTaskContext", () => {
     expect(persisted?.attachedEvidence?.modelSummaryLabel).toBe("orders (3)");
   });
 
+  it.each(["rebound", "deleted", "closed", "switched"])("aborts a queued attachment if the task was %s during validation", async state => {
+    const task = await saveAgentTask(makeTask());
+    let latest!: ReturnType<typeof useActiveTask>;
+    render(<ActiveTaskProvider repoKey={task.repoKey}>
+      <ContextHarness onContext={ctx => { latest = ctx; }} />
+    </ActiveTaskProvider>);
+    await screen.findByRole("region", { name: "Active Task" });
+    await act(async () => {
+      let selected = true;
+      const pending = latest.attachModelEvidence("do not attach", undefined, undefined, {
+        kind: "preflight", isCurrent: () => selected,
+        validate: async () => {
+          if (state === "deleted") {
+            const storage = await import("../../code-view/agents/agent-storage");
+            await storage.deleteAgentTask(task.repoKey, task.id);
+          } else if (state === "switched") {
+            const other = await saveAgentTask(makeTask({ id: "other" }));
+            latest.selectTask(other);
+            selected = false;
+          } else {
+            await saveAgentTask(state === "closed" ? { ...task, stage: "done" }
+              : { ...task, externalRef: { ...task.externalRef!, headSha: "new" } });
+          }
+        },
+      });
+      await expect(pending).rejects.toThrow(state === "deleted" ? /no longer exists/ : /Task changed/);
+    });
+    const records = await listAgentTasks(task.repoKey);
+    expect(records.some(item => item.attachedEvidence)).toBe(false);
+    if (state === "deleted") expect(records).toHaveLength(0);
+  });
+
   it("clears the active task from ActiveTaskBar when marked done", async () => {
     const task = makeTask();
     await saveAgentTask(task);

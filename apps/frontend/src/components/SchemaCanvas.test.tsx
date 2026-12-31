@@ -39,6 +39,16 @@ describe("SchemaCanvas table selection", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+  it("highlights only the exact selected review column and clears the highlight with selection", async () => {
+    const table = reportSnapshot.schemas[0].tables[1];
+    const { container, rerender } = render(<CanvasHarness selectedTable={table} focusedColumn="id" />);
+    const focused = () => container.querySelectorAll('.table-column[data-column-focus="true"]');
+    await waitFor(() => expect(focused()).toHaveLength(1));
+    expect(focused()[0].closest(".react-flow__node")).toHaveAttribute("data-id", "public.orders");
+    rerender(<CanvasHarness />);
+    expect(focused()).toHaveLength(0);
+  });
+
   it("preserves the viewport, positions and selection through unchanged refresh cycles without rerunning layout", async () => {
     const canvasSettings = defaultAppSettings().canvas;
     const { container, rerender } = render(<CanvasHarness canvasSettings={canvasSettings} semantics={positionedSemantics} />);
@@ -102,6 +112,41 @@ describe("SchemaCanvas table selection", () => {
     expect(lock).toHaveAttribute("aria-pressed", "false");
     expect(boxSelect).toBeEnabled();
     expect(node.querySelector(".table-resize-handle")).toBeInTheDocument();
+  });
+
+  it("shows changed tables and direct neighbors temporarily and restores the full layout", async () => {
+    const save = vi.fn();
+    const changes = collectModelTableChanges(reportSnapshot, {
+      ...diagramChangeSet, afterSnapshotId: reportSnapshot.id,
+      operations: [{ operationType: "alterColumn", object: { kind: "column", schema: "public.customers", name: "name" }, risk: "low", before: "text", after: "uuid" }],
+    });
+    const count = vi.fn();
+    const { container, rerender } = render(<CanvasHarness modelTableChanges={changes} semantics={positionedSemantics} onSaveLayout={save} onVisibleTableCount={count} />);
+    expect(count).toHaveBeenLastCalledWith(3);
+    const toggle = screen.getByRole("button", { name: "1 changed + neighbors" });
+    const node = (id: string) => container.querySelector<HTMLElement>('.react-flow__node[data-id="' + id + '"]');
+    await waitFor(() => expect(canvasToolButton("Auto layout")).toBeEnabled());
+    const previousPosition = node("archive.orders")!.style.transform;
+    expect(node("public.customers")?.querySelector(".table-change-symbol")).toHaveTextContent("~");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(node("archive.orders")).toBeNull());
+    expect(count).toHaveBeenLastCalledWith(2);
+    expect(node("public.customers")).not.toBeNull();
+    expect(node("public.orders")).not.toBeNull();
+    await waitFor(() => expect(canvasToolButton("Auto layout")).toBeEnabled());
+    fireEvent.click(canvasToolButton("Auto layout"));
+    await waitFor(() => expect(canvasToolButton("Auto layout")).toBeEnabled());
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(node("archive.orders")?.style.transform).toBe(previousPosition));
+    expect(count).toHaveBeenLastCalledWith(3);
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    rerender(<CanvasHarness modelTableChanges={changes} query="archive" semantics={positionedSemantics} onSaveLayout={save} />);
+    await waitFor(() => expect(node("archive.orders")).not.toBeNull());
+    expect(screen.queryByRole("button", { name: "1 changed + neighbors" })).toBeNull();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("marks changed tables on the live model without adding removed nodes or disabling layout", async () => {

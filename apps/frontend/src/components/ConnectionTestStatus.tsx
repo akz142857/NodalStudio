@@ -56,11 +56,10 @@ export function ConnectionTestStatus({ state, form, onRequireTls }: {
   else if (cancelled && phase !== "configuration" && phase !== "ssh") database.label = bt("business.cancelled");
   const warning = !localFile && tls.tone === "warning";
   const tone: Tone = running ? "running" : failure ? "error" : cancelled ? "neutral" : warning ? "warning" : "success";
-  const unencryptedRejected = failure?.code === "unencryptedConnectionRejected";
-  const retryWithTls = unencryptedRejected ? onRequireTls : undefined;
-  const failureTitle = unencryptedRejected
-    ? bt("connectionErrors.unencryptedConnectionRejectedTitle")
-    : failure && stageLabels[failure.stage];
+  const tlsTitle = failure?.code === "mysqlLoginRequiresTls" ? bt("connectionErrors.mysqlLoginRequiresTls")
+    : failure?.code === "unencryptedConnectionRejected" ? bt("connectionErrors.unencryptedConnectionRejectedTitle") : undefined;
+  const retryWithTls = tlsTitle ? onRequireTls : undefined;
+  const failureTitle = tlsTitle ?? (failure && stageLabels[failure.stage]);
   const title = running ? state.cancelling ? bt("business.cancellingConnectionTest") : bt("business.testingConnection") : failureTitle ?? (cancelled ? bt("business.connectionTestCancelled") : warning ? bt("business.connectedReviewTLS") : bt(server ? "serverConnection.connected" : "business.connectionSuccessful"));
   let detail: string | undefined;
   if (retryWithTls) detail = bt("connectionTls.retryHelp");

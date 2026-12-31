@@ -1,9 +1,15 @@
+/// <reference types="node" />
+import { webcrypto } from "node:crypto";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
 import { useGitHubSyncStore } from "../../../lib/github-sync";
+import { getPlatform, type SchemaChangeSet } from "../../../platform";
+import { checkoutStamp, evidenceTaskBinding } from "../../agents/task-evidence";
+import { prepareEvidence } from "../../github/migration-evidence";
+import { reportSnapshot } from "../../../test/schema-report-fixture";
 import * as agentCliDriver from "../../../platform/agent-cli-driver";
 import * as agentPipeline from "../../../platform/agent-pipeline";
 import type {
@@ -694,6 +700,90 @@ describe("CodeStartWorkModal", () => {
 });
 
 describe("CodeDraftPrModal", () => {
+  it("withholds unverified comparisons and rechecks the task and checkout before publishing", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const checkout = { headCommit: "head", fingerprint: "same", dirtyFiles: [] };
+    const fingerprint = vi.spyOn(agentCliDriver, "computeWorkspaceDiffFingerprint").mockResolvedValue(checkout);
+    const getSnapshot = vi.spyOn(getPlatform(), "getSnapshot").mockImplementation(id => Promise.resolve({
+      ...reportSnapshot, id, fingerprint: id + "-fp",
+    }));
+    vi.mocked(githubApi.codeReviewReadPrTemplate).mockResolvedValue(null);
+    const task: AgentTaskRecord = {
+      id: "schema-pr", repoKey: "repo-1", title: "Migrate", goal: "Check schema",
+      acceptanceCriteria: "", stage: "test", revision: 1, deviceWorktreePath: "/tmp/worktrees/schema",
+      baseCommit: "base", targetCommit: checkout.headCommit, isWorktreeSnapshot: true,
+      diffFingerprint: checkout.fingerprint, contextPaths: [], createdAt: "2026-12-06", updatedAt: "2026-12-06",
+    };
+    const changes: SchemaChangeSet = {
+      id: "id", beforeSnapshotId: "old", afterSnapshotId: "new", createdAt: reportSnapshot.capturedAt, operations: [],
+      riskSummary: { high: 0, medium: 0, low: 0, informational: 0 },
+    };
+    const platform = getPlatform();
+    const diff = vi.spyOn(platform, "compareSnapshots").mockResolvedValue(changes);
+    const prepared = await prepareEvidence({ kind: "history", platform, changeSet: changes,
+      before: await platform.getSnapshot("old"), snapshot: await platform.getSnapshot("new") });
+    task.attachedEvidence = {
+      modelMigrationMarkdown: prepared.markdown, modelPreflightMarkdown: "Single-snapshot check",
+      modelPreflightBinding: evidenceTaskBinding(task),
+      schemaComparison: {
+        ...prepared.comparison!, headCommit: checkout.headCommit, diffFingerprint: checkout.fingerprint,
+        taskBinding: evidenceTaskBinding(task), checkoutStamp: await checkoutStamp(task),
+      },
+    };
+    await agentStorage.saveAgentTask(task);
+    try {
+      renderWithI18n(<CodeDraftPrModal projectId="proj-1" repoKey={task.repoKey} host="github.com" owner="octocat"
+        repo="hello-world" defaultHeadBranch="schema" task={task} onDismiss={vi.fn()} onPublished={vi.fn()} />);
+      const textarea = screen.getByLabelText<HTMLTextAreaElement>("PR Description & Evidence");
+      await waitFor(() => expect(textarea.value).toContain("0 schema change(s)"));
+      const branch = screen.getByLabelText("Head Branch");
+      fireEvent.change(branch, { target: { value: "other" } });
+      expect(textarea.value).toContain("Single-snapshot check");
+      expect(textarea.value).not.toContain("0 schema change(s)");
+      expect(textarea.value).toContain("cannot be verified");
+      fireEvent.change(branch, { target: { value: "schema" } });
+      fireEvent.change(textarea, { target: { value: "Edited\n" + textarea.value.replace("high-risk", "edited high-risk") } });
+      fingerprint.mockResolvedValue({ ...checkout, fingerprint: "new" });
+      fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("cannot be verified");
+      expect(githubApi.codeReviewGitPushBranch).not.toHaveBeenCalled();
+      expect(githubApi.githubCreateDraftPr).not.toHaveBeenCalled();
+
+      fingerprint.mockResolvedValue(checkout);
+      vi.mocked(githubApi.codeReviewGitPushBranch).mockResolvedValueOnce({
+        remote: "origin", branch: "schema", headSha: "different", output: "",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
+      await waitFor(() => expect(githubApi.codeReviewGitPushBranch).toHaveBeenCalledWith(
+        "proj-1", "origin", "schema", false, checkout.headCommit,
+      ));
+      expect(await screen.findByRole("alert")).toHaveTextContent("cannot be verified");
+      expect(githubApi.githubCreateDraftPr).not.toHaveBeenCalled();
+    } finally {
+      fingerprint.mockRestore();
+      getSnapshot.mockRestore();
+      diff.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rechecks the saved attachment after a simulated push before creating a draft", async () => {
+    const task = await agentStorage.saveAgentTask(preflightTask(makeTaskItem()));
+    vi.mocked(githubApi.codeReviewReadPrTemplate).mockResolvedValue(null);
+    vi.mocked(githubApi.codeReviewGitPushBranch).mockImplementationOnce(async () => {
+      await agentStorage.saveAgentTask({ ...task, attachedEvidence: null });
+      return { remote: "origin", branch: "schema", headSha: "head", output: "" };
+    });
+    renderWithI18n(<CodeDraftPrModal projectId="proj-1" repoKey={task.repoKey} host="github.com" owner="octocat"
+      repo="hello-world" defaultHeadBranch="schema" task={task} onDismiss={vi.fn()} onPublished={vi.fn()} />);
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>("PR Description & Evidence");
+    expect(textarea.value).toContain("DB Preflight");
+    fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot be verified");
+    expect(githubApi.codeReviewGitPushBranch).toHaveBeenCalledOnce();
+    expect(githubApi.githubCreateDraftPr).not.toHaveBeenCalled();
+  });
+
   it("loads PR template, handles sandbox_git_unavailable push fallback cleanly, and reports reusedExisting", async () => {
     vi.mocked(githubApi.codeReviewReadPrTemplate).mockResolvedValue({
       path: ".github/pull_request_template.md",
@@ -1034,6 +1124,20 @@ describe("CodeDraftPrModal", () => {
   });
 });
 
+function preflightTask(item: GitHubTaskItem): AgentTaskRecord {
+  const task: AgentTaskRecord = {
+    id: "review", repoKey: "repo-1", title: "Review", goal: "Inspect schema",
+    acceptanceCriteria: "", stage: "test", revision: 1, deviceWorktreePath: "/tmp/PR",
+    baseCommit: item.baseSha, targetCommit: item.headSha, isWorktreeSnapshot: false, diffFingerprint: null,
+    contextPaths: [], createdAt: "2026-12-06", updatedAt: "2026-12-06", externalRef: { ...item, provider: "github" },
+  };
+  task.attachedEvidence = {
+    modelPreflightBinding: evidenceTaskBinding(task),
+    modelPreflightMarkdown: "<details><summary>DB Preflight</summary></details>",
+  };
+  return task;
+}
+
 describe("CodeReviewSummaryModal", () => {
   it("includes only findings from the reviewed revision and excludes evidence retained across a task rebind", () => {
     const item = makeTaskItem({ kind: "pr", number: 19, baseSha: "abcd", headSha: "1234" });
@@ -1052,6 +1156,7 @@ describe("CodeReviewSummaryModal", () => {
     expect(selected.additionalComments).toEqual([{ path: "a.ts", text: "private" }]);
     expect(selected.initialTestSummary).toBeNull();
     expect(selected.initialModelSelected).toBe(false);
+    expect(selected.modelEvidenceMarkdown).toBeNull();
     expect(collectPrSummaryInput("other", item).localComments).toEqual([]);
     task.attachedEvidence.testedCommitSha = "1234";
     expect(collectPrSummaryInput(project, item, task).initialTestSummary).toBe("old tests");
@@ -1068,6 +1173,7 @@ describe("CodeReviewSummaryModal", () => {
         headSha: "abcdef123456",
       }),
     });
+    const saved = await agentStorage.saveAgentTask(preflightTask(prDetail.item));
     const posted: GitHubCommentItem = {
       id: 700,
       author: "octocat",
@@ -1090,7 +1196,8 @@ describe("CodeReviewSummaryModal", () => {
         detail={prDetail}
         localHeadSha="abcdef123456"
         localComments={[{ path: "src/auth.ts", line: 18, text: "Guard null session token" }]}
-        modelEvidenceMarkdown="<details><summary>DB Migration</summary></details>"
+        modelEvidenceTask={saved}
+        modelEvidenceMarkdown={saved.attachedEvidence?.modelPreflightMarkdown}
         onDismiss={vi.fn()}
         onPosted={onPosted}
         onOpenExternalUrl={onOpenExternalUrl}
@@ -1099,7 +1206,7 @@ describe("CodeReviewSummaryModal", () => {
 
     const preview = screen.getByLabelText("Export Review Summary");
     expect((preview as HTMLTextAreaElement).value).toContain("src/auth.ts:18");
-    expect((preview as HTMLTextAreaElement).value).toContain("DB Migration");
+    expect((preview as HTMLTextAreaElement).value).toContain("DB Preflight");
 
     fireEvent.click(screen.getByRole("button", { name: "Post PR Comment & Open GitHub" }));
 
@@ -1113,6 +1220,49 @@ describe("CodeReviewSummaryModal", () => {
     expect(onPosted).toHaveBeenCalledWith(posted);
     expect(onOpenExternalUrl).toHaveBeenCalledWith(posted.url);
     expect(screen.getByRole("button", { name: "Comment Posted" })).toBeDisabled();
+  });
+
+  it("blocks a stale attachment after a task is rebound to the same PR at a different head", async () => {
+    const item = makeTaskItem({ kind: "pr", baseSha: "aa", headSha: "bb" });
+    const saved = await agentStorage.saveAgentTask(preflightTask(item));
+    const props = collectPrSummaryInput("checkout", item, saved);
+    expect(props.modelEvidenceMarkdown).toContain("DB Preflight");
+    const updated = await agentStorage.saveAgentTask({ ...saved, externalRef: { ...saved.externalRef!, headSha: "new" } });
+    expect(collectPrSummaryInput("checkout", { ...item, headSha: "new" }, updated).modelEvidenceMarkdown).toBeNull();
+    renderWithI18n(<CodeReviewSummaryModal detail={makeTaskDetail({ item })} {...props}
+      initialModelSelected onDismiss={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Post PR Comment/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot be verified");
+    expect(githubApi.githubPostPrSummaryComment).not.toHaveBeenCalled();
+  });
+
+  it("discards a late clipboard request after switching to another task on the same PR", async () => {
+    const item = makeTaskItem({ kind: "pr", baseSha: "aa", headSha: "bb" });
+    const saved = await agentStorage.saveAgentTask(preflightTask(item));
+    const other = { ...saved, id: "other", attachedEvidence: null };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    let resolve!: (records: AgentTaskRecord[]) => void;
+    const list = vi.spyOn(agentStorage, "listAgentTasks").mockImplementationOnce(() =>
+      new Promise<AgentTaskRecord[]>(done => { resolve = done; }));
+    const draft = (task: AgentTaskRecord) => <TestWrapper>
+      <CodeReviewSummaryModal detail={makeTaskDetail({ item })} {...collectPrSummaryInput("checkout", item, task)}
+        initialModelSelected onDismiss={vi.fn()} />
+    </TestWrapper>;
+    try {
+      const { rerender } = render(draft(saved));
+      fireEvent.click(screen.getByRole("button", { name: "Copy Markdown" }));
+      expect(list).toHaveBeenCalledOnce();
+      rerender(draft(other));
+      await act(() => { resolve([saved]); return Promise.resolve(); });
+      expect(screen.getByLabelText<HTMLTextAreaElement>("Export Review Summary").value).not.toContain("DB Preflight");
+      expect(writeText).not.toHaveBeenCalled();
+    } finally {
+      list.mockRestore();
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 
   it.each(["comment_unconfirmed", "git_branch_head_changed"])("prevents repeat submission after %s", async (code) => {

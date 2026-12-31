@@ -29,6 +29,28 @@ vi.mock("../graph/elk-layout", async (load) => ({ ...await load<typeof import(".
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); probe.store = undefined; probe.renders.clear(); probe.panels = 0; });
 
+it("applies the first configured large model or render threshold, including the boundary", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("DOMMatrixReadOnly", class { m22 = 1; });
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+  const tables = Array.from({ length: 100 }, (_, i) => diagramTable("table_" + i, [diagramColumn("id", 1)]));
+  const snapshot = { ...reportSnapshot, schemas: [{ name: "public", tables, views: [], enums: [] }] };
+  const canvas = (largeModelThreshold: number, renderDegradeThreshold: number) =>
+    <SchemaCanvas snapshot={snapshot} query="" canvasSettings={{ ...defaultAppSettings().canvas, largeModelThreshold }}
+      renderDegradeThreshold={renderDegradeThreshold} onSelectTable={() => {}} runtimeKind="desktop" />;
+  const { container, rerender } = render(canvas(101, 2000));
+  await waitFor(() => expect(probe.store?.getState().nodes).toHaveLength(100));
+  const flow = container.querySelector(".schema-canvas-flow");
+  expect(flow).not.toHaveClass("large-model-mode");
+  rerender(canvas(100, 2000));
+  expect(flow).toHaveClass("large-model-mode");
+  rerender(canvas(2000, 100));
+  expect(flow).toHaveClass("large-model-mode");
+  rerender(canvas(2000, 101));
+  expect(flow).not.toHaveClass("large-model-mode");
+});
+
 it("keeps 1,000 tables in the model while culling offscreen DOM, avoiding unrelated renders, and restoring all tables for export", async () => {
   const frames = animationFrames(16);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });

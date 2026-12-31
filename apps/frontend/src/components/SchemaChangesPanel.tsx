@@ -1,15 +1,10 @@
+import { MigrationEvidence } from "./change-review/ReviewMigrationEvidence";
 import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n, type Translate } from "../i18n";
-import { Button } from "../design-system/Button";
-import { computeWorkspaceDiffFingerprint } from "../platform/agent-cli-driver";
-import { capturedComparison } from "./agents/task-evidence";
 import { OperationFeedback } from "./OperationFeedback";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { DatabaseSnapshot, NodalStudioPlatform, RuntimeInfo, SchemaChangeSet, SchemaOperation } from "../platform";
 import type { RiskLevel } from "../platform/types";
-import { useActiveTask } from "./github/ActiveTaskContext";
-import { buildModelMigrationEvidenceMarkdown } from "./github/github-evidence";
-import { runSchemaPreflight, type PreflightReport } from "../preflight/schema-preflight";
 import { changeLabel, operationProperties, propertyLabel, propertyValue } from "./schema-change-details";
 import { useComparisonSnapshot, type SnapshotState } from "./use-comparison-snapshot";
 
@@ -124,17 +119,6 @@ function OperationDetail({ operation, before, after }: { operation: SchemaOperat
 
 export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runtimeKind }: SchemaChangesPanelProps) {
   const { t: bt } = useI18n();
-  const { activeTask, attachModelEvidence } = useActiveTask();
-  const [evidenceNotice, setEvidenceNotice] = useState<string | null>(null);
-  const evidenceTimerRef = useRef<number | undefined>(undefined);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      window.clearTimeout(evidenceTimerRef.current);
-    };
-  }, []);
   const before = useComparisonSnapshot(changeSet.beforeSnapshotId, currentSnapshot, platform, runtimeKind);
   const after = useComparisonSnapshot(changeSet.afterSnapshotId, currentSnapshot, platform, runtimeKind);
   const [search, setSearch] = useState("");
@@ -142,7 +126,6 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
   const [type, setType] = useState("all");
   const [page, setPage] = useState(0);
   const [selectedIndex, setSelectedIndex] = useState<number>();
-  const comparison = capturedComparison(changeSet, before.snapshot, after.snapshot);
   const operations = changeSet.operations;
   const types = [...new Set(operations.map((operation) => operation.operationType))].sort();
   const filtered = useMemo(() => {
@@ -158,63 +141,13 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
   const selected = visible.find(({ index }) => index === selectedIndex) ?? visible[0];
   function resetPage() { setPage(0); setSelectedIndex(undefined); }
   function goToPage(nextPage: number) { setPage(nextPage); setSelectedIndex(undefined); }
-  async function handleExportMigrationEvidence() {
-    const targetSnapshot = after.snapshot ?? currentSnapshot;
-    let preflightReport: PreflightReport | null = null;
-    try {
-      preflightReport = runSchemaPreflight(targetSnapshot);
-    } catch {
-      // Ignore preflight errors; migration evidence still captures the schema change set.
-    }
-    const markdown = buildModelMigrationEvidenceMarkdown({
-      dialect: preflightReport?.dialect ?? targetSnapshot.database.databaseType,
-      databaseVersion: targetSnapshot.database.version,
-      changeSet,
-      preflightReport,
-    });
-    void navigator.clipboard?.writeText(markdown).catch(() => undefined);
-    window.clearTimeout(evidenceTimerRef.current);
-    if (activeTask && comparison) {
-      const label = `${currentSnapshot.database.name} (${operations.length})`;
-      const targetNumber = activeTask.externalRef?.number;
-      try {
-        const anchor = activeTask.deviceWorktreePath
-          ? await computeWorkspaceDiffFingerprint(activeTask.deviceWorktreePath).catch(() => null)
-          : null;
-        await attachModelEvidence(markdown, label, {
-          ...comparison,
-          headCommit: anchor?.headCommit ?? null,
-          diffFingerprint: anchor && anchor.fingerprint !== "unavailable" ? anchor.fingerprint : null,
-        });
-        if (!mountedRef.current) return;
-        setEvidenceNotice(targetNumber ? bt("model.migrationEvidenceAttached", { number: targetNumber }) : bt("taskEvidence.attached"));
-      } catch {
-        if (!mountedRef.current) return;
-        setEvidenceNotice(bt("codeReview.tasks.evidenceAttachFailed"));
-      }
-    } else {
-      if (!mountedRef.current) return;
-      setEvidenceNotice(bt("model.migrationEvidenceCopied"));
-    }
-    evidenceTimerRef.current = window.setTimeout(() => {
-      if (mountedRef.current) setEvidenceNotice(null);
-    }, 3000);
-  }
-
   return (
     <section className="schema-changes-panel" aria-label={bt("business.schemaComparison")}>
       <header className="diff-header">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
           <h2>{operations.length} {bt(operations.length === 1 ? "business.structuralChange" : "business.structuralChanges")}</h2>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <Button size="small" variant="ghost" disabled={Boolean(activeTask && !comparison)} onClick={() => void handleExportMigrationEvidence()}>
-              {activeTask?.externalRef
-                ? bt("model.attachMigrationEvidence", { number: activeTask.externalRef.number })
-                : activeTask ? bt("taskEvidence.attachTo", { title: activeTask.title }) : bt("model.copyMigrationEvidence")}
-            </Button>
-            {activeTask && !comparison && <span>{bt("taskEvidence.pending")}</span>}
-            {evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}
-          </div>
+          <MigrationEvidence input={{ kind: "history", platform, changeSet, before: before.snapshot, snapshot: after.snapshot ?? currentSnapshot }}
+            disabled={before.loading || after.loading} />
         </div>
         <p>{bt("business.changesAreReadFrom")} <strong>{bt("business.beforeAfterDetail")}</strong>{bt("businessExtra.addedAndRemovedObjectsFollowThisDirectionRegardlessOfCapture")}</p>
         <div className="diff-direction" aria-label={bt("business.comparisonDirection")}>

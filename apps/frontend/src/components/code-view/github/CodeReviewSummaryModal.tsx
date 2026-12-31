@@ -1,5 +1,5 @@
 import { DialogGrip } from "../../../design-system/DialogGrip";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useId, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -17,6 +17,10 @@ import {
   composePrReviewSummaryMarkdown,
   type ReviewCommentExcerpt,
 } from "../../github/github-evidence";
+import { currentPublicationEvidence, shareableModel } from "../../github/publication-evidence";
+import { evidenceTaskSession } from "../../agents/task-evidence";
+import { prReviewKey } from "../code-review-scope";
+import type { AgentTaskRecord } from "../agents/agent-types";
 import "./code-tasks.css";
 
 export interface CodeReviewSummaryModalProps {
@@ -27,6 +31,7 @@ export interface CodeReviewSummaryModalProps {
   initialOverviewSelected?: boolean;
   initialModelSelected?: boolean;
   modelEvidenceMarkdown?: string | null;
+  modelEvidenceTask?: AgentTaskRecord | null;
   initialTestSummary?: string | null;
   initialOverviewNote?: string | null;
   accountId?: string | null;
@@ -37,7 +42,8 @@ export interface CodeReviewSummaryModalProps {
 
 export function CodeReviewSummaryModal(props: CodeReviewSummaryModalProps) {
   const pr = props.detail.item;
-  const key = JSON.stringify([pr.host, pr.owner, pr.repo, pr.number, pr.baseSha, pr.headSha, props.accountId]);
+  const key = JSON.stringify([pr.host, pr.owner, pr.repo, pr.number, pr.baseSha, pr.headSha, props.accountId,
+    props.modelEvidenceTask && evidenceTaskSession(props.modelEvidenceTask)]);
   return <ReviewDraft key={key} {...props} />;
 }
 
@@ -51,6 +57,7 @@ function ReviewDraft(props: CodeReviewSummaryModalProps) {
     pr: { ...props.detail.item },
     localHeadSha: props.localHeadSha,
     modelEvidenceMarkdown: props.modelEvidenceMarkdown,
+    modelEvidenceTask: props.modelEvidenceTask,
     verified: props.localComments.map((entry) => ({ ...entry })),
     additional: (props.additionalComments ?? []).map((entry) => ({ ...entry })),
   }));
@@ -80,13 +87,16 @@ function ReviewDraft(props: CodeReviewSummaryModalProps) {
 
   const [copiedBody, setCopiedBody] = useState<string>();
   const [copyFailed, setCopyFailed] = useState(false);
+  const [invalidCopy, setInvalidCopy] = useState(false);
   const [posting, setPosting] = useState(false);
   const [postedComment, setPostedComment] = useState<GitHubCommentItem | null>(null);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
 
-  useEffect(() => {
+  const copySequence = useRef(0);
+  useLayoutEffect(() => () => { copySequence.current++; }, [body, includeModel]);
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -120,19 +130,36 @@ function ReviewDraft(props: CodeReviewSummaryModalProps) {
     setCopiedBody(undefined);
   };
 
+  const confirmModel = async () => {
+    const task = snapshot.modelEvidenceTask;
+    const ref = task?.externalRef;
+    if (!task || ref?.kind !== "pr" || !pr.baseSha || !pr.headSha || hasHeadDrift
+      || prReviewKey(task.repoKey, ref) !== prReviewKey(task.repoKey, pr)) return false;
+    const selected = shareableModel(task, task.attachedEvidence?.schemaComparison?.headCommit === pr.headSha);
+    return !!selected && selected.markdown === modelEvidenceMarkdown && currentPublicationEvidence(task, selected);
+  };
+
   const handleCopyMarkdown = async () => {
     if (!canExport) return;
+    const request = ++copySequence.current;
+    const current = () => mountedRef.current && copySequence.current === request;
     try {
       setCopyFailed(false);
+      setInvalidCopy(false);
+      if (includeModel && hasModelEvidence && !await confirmModel()) {
+        if (current()) setInvalidCopy(true);
+        return;
+      }
+      if (!current()) return;
       await navigator.clipboard.writeText(body);
-      if (mountedRef.current) {
+      if (current()) {
         setCopiedBody(body);
         window.setTimeout(() => {
-          if (mountedRef.current) setCopiedBody(undefined);
+          if (current()) setCopiedBody(undefined);
         }, 1800);
       }
     } catch {
-      if (mountedRef.current) setCopyFailed(true);
+      if (current()) setCopyFailed(true);
     }
   };
 
@@ -142,6 +169,8 @@ function ReviewDraft(props: CodeReviewSummaryModalProps) {
     setPosting(true);
     setError(null);
     try {
+      if (includeModel && hasModelEvidence && !await confirmModel()) throw new Error(t("modelEvidence.unverified"));
+      if (!mountedRef.current) return;
       const comment = await githubPostPrSummaryComment({
         host: pr.host,
         owner: pr.owner,
@@ -353,6 +382,9 @@ function ReviewDraft(props: CodeReviewSummaryModalProps) {
         {previousDraft && <details><summary>{t("codeReview.tasks.summaryPrevious")}</summary>
           <pre className="code-summary-version">{previousDraft}</pre>
         </details>}
+        {invalidCopy && includeModel && <div className="code-tasks-banner" data-tone="warning" role="alert">
+          {t("modelEvidence.unverified")}
+        </div>}
         {copyFailed && <div className="code-tasks-banner" data-tone="warning" role="alert">
           {t("codeReview.tasks.summaryCopyError")}
         </div>}

@@ -410,7 +410,7 @@ export class TauriPlatform implements NodalStudioPlatform {
   previewRelationshipBatch(input: import("./relationship-batches").ReviewRequest): Promise<import("./relationship-batches").ReviewPreview> { return invoke("preview_relationship_batch", { input }); }
   applyRelationshipBatch(input: import("./relationship-batches").ApplyReviewBatch): Promise<import("./relationship-batches").ReviewBatch> { return invoke("apply_relationship_batch", { input }); }
   listRelationshipBatches(sourceId: string): Promise<import("./relationship-batches").ReviewBatch[]> { return invoke("list_relationship_batches", { input: { sourceId } }); }
-  undoRelationshipBatch(sourceId: string, batchId: string): Promise<import("./relationship-batches").ReviewBatch> { return invoke("undo_relationship_batch", { input: { sourceId, batchId } }); }
+  undoRelationshipBatch(sourceId: string, batchId: string, snapshotId: string): Promise<import("./relationship-batches").ReviewBatch> { return invoke("undo_relationship_batch", { input: { sourceId, batchId, snapshotId } }); }
 
   exportQueryResult(input: import("./types").QueryExportInput): Promise<string | null> { const { locale, ...exportInput } = input; return invoke("export_query_result", { ...(locale ? { locale } : {}), input: { ...exportInput, result: { ...input.result, rows: input.result.rows.map((row) => row.map((cell) => cell.kind === "json" && cell.raw !== undefined ? { ...cell, value: null } : cell)) } } }); }
   getChangeReview(sourceId: string, query?: import("./change-review-types").ChangeReviewQuery): Promise<import("./change-review-types").ChangeReviewWorkspace> { return invoke("get_change_review", { sourceId, query }); }
@@ -749,28 +749,28 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke<RelationshipValidation>("validate_logical_relationship", { input });
   }
 
-  createLogicalRelationship(input: SaveLogicalRelationshipInput): Promise<LogicalRelationship> {
-    return invoke<LogicalRelationship>("create_logical_relationship", { input });
+  createLogicalRelationship(input: SaveLogicalRelationshipInput, snapshotId: string): Promise<LogicalRelationship> {
+    return invoke<LogicalRelationship>("create_logical_relationship", { input: { ...input, snapshotId } });
   }
 
-  updateLogicalRelationship(input: SaveLogicalRelationshipInput): Promise<LogicalRelationship> {
-    return invoke<LogicalRelationship>("update_logical_relationship", { input });
+  updateLogicalRelationship(input: SaveLogicalRelationshipInput, snapshotId: string): Promise<LogicalRelationship> {
+    return invoke<LogicalRelationship>("update_logical_relationship", { input: { ...input, snapshotId } });
   }
 
-  deleteLogicalRelationship(sourceId: string, relationshipId: string): Promise<boolean> {
-    return invoke<boolean>("delete_logical_relationship", { input: { sourceId, relationshipId } });
+  deleteLogicalRelationship(sourceId: string, relationshipId: string, snapshotId: string, expectedVersion: number): Promise<boolean> {
+    return invoke<boolean>("delete_logical_relationship", { input: { sourceId, relationshipId, snapshotId, expectedVersion } });
   }
 
-  ignoreRelationshipInference(sourceId: string, relationshipKey: string): Promise<IgnoredRelationshipInference> {
-    return invoke<IgnoredRelationshipInference>("ignore_relationship_inference", { input: { sourceId, relationshipKey } });
+  ignoreRelationshipInference(sourceId: string, relationshipKey: string, snapshotId: string): Promise<IgnoredRelationshipInference> {
+    return invoke<IgnoredRelationshipInference>("ignore_relationship_inference", { input: { sourceId, relationshipKey, snapshotId } });
   }
 
   listIgnoredRelationshipInferences(sourceId: string): Promise<IgnoredRelationshipInference[]> {
     return invoke<IgnoredRelationshipInference[]>("list_ignored_relationship_inferences", { input: { sourceId } });
   }
 
-  restoreRelationshipInference(sourceId: string, relationshipKey: string): Promise<boolean> {
-    return invoke<boolean>("restore_relationship_inference", { input: { sourceId, relationshipKey } });
+  restoreRelationshipInference(sourceId: string, relationshipKey: string, snapshotId: string): Promise<boolean> {
+    return invoke<boolean>("restore_relationship_inference", { input: { sourceId, relationshipKey, snapshotId } });
   }
 
   saveAnnotation(input: SaveAnnotationInput): Promise<ObjectAnnotation> {

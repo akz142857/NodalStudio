@@ -1,5 +1,5 @@
 import type { GitHubCommentItem, GitHubTaskDetail, GitHubTaskItem } from "../../platform/github";
-import type { SchemaChangeSet } from "../../platform/types";
+import type { DatabaseSnapshot, SchemaChangeSet } from "../../platform/types";
 import type { PreflightReport } from "../../preflight/schema-preflight";
 import type { AgentTaskEvidenceBundle, GitHubExternalRef } from "../code-view/agents/agent-types";
 
@@ -134,14 +134,38 @@ export function buildTaskBriefPrompt({
     }
   }
 
-  if (attachedEvidence?.modelMigrationMarkdown) {
-    lines.push("", "### Attached Database Migration Evidence", attachedEvidence.modelMigrationMarkdown);
+  const evidence = taskModelEvidence(attachedEvidence);
+  if (evidence) {
+    lines.push("", "### Attached Database Migration Evidence", evidence);
   }
 
   return lines.join("\n");
 }
 
+/** Local history may contain a legacy attachment with no pair. A draft PR
+ * must never auto-include its unverified risk counts. */
+export function taskModelEvidence(
+  bundle?: AgentTaskEvidenceBundle | null,
+  mode: "local" | "verified" | "unverified" = "local",
+): string | null {
+  const comparison = bundle?.schemaComparison;
+  const report = bundle?.modelMigrationMarkdown;
+  const unverified = !comparison?.origin || !comparison.taskBinding || !comparison.checkoutStamp || !comparison.headCommit
+    || !comparison.diffFingerprint || comparison.beforeId === comparison.afterId
+    || comparison.selectionChanged || mode === "unverified";
+  const parts: string[] = [];
+  if (report && mode === "local") {
+    parts.push("> Unverified historical attachment. Reopen the original snapshots before relying on these counts.");
+  }
+  if (report && (mode === "local" || !unverified)) parts.push(report);
+  if (bundle?.modelPreflightMarkdown) parts.push(bundle.modelPreflightMarkdown);
+  return parts.join("\n\n") || null;
+}
+
 export interface ModelMigrationEvidenceInput {
+  before?: Pick<DatabaseSnapshot, "capturedAt" | "fingerprint">;
+  after?: Pick<DatabaseSnapshot, "capturedAt" | "fingerprint">;
+  review?: { completed: boolean; pending: number };
   dialect: string;
   databaseVersion?: string | null;
   changeSet?: SchemaChangeSet | null;
@@ -154,10 +178,20 @@ export function buildModelMigrationEvidenceMarkdown({
   dialect,
   databaseVersion,
   changeSet,
+  before, after, review,
   preflightReport,
   backfillStatus = "pending",
   rollbackStatus = "pending",
 }: ModelMigrationEvidenceInput): string {
+  if (changeSet) {
+    const { beforeSnapshotId, afterSnapshotId, operations, riskSummary } = changeSet;
+    const risks = ["high", "medium", "low", "informational"] as const;
+    if (!beforeSnapshotId || !afterSnapshotId || beforeSnapshotId === afterSnapshotId || !Array.isArray(operations)
+      || !riskSummary || operations.some(op => !risks.includes(op.risk))
+      || risks.some(risk => riskSummary[risk] !== operations.filter(op => op.risk === risk).length)) {
+      throw new Error("Invalid schema comparison");
+    }
+  }
   const ops = changeSet?.operations ?? [];
   const highRisk = ops.filter((op) => op.risk === "high");
   const mediumRisk = ops.filter((op) => op.risk === "medium");
@@ -172,17 +206,34 @@ export function buildModelMigrationEvidenceMarkdown({
 
   const lines: string[] = [
     "<details>",
-    `<summary>Database Migration Evidence — ${engineLabel} (${ops.length} schema change(s), ${highRisk.length} high-risk)</summary>`,
+    changeSet
+      ? `<summary>Database Migration Evidence — ${engineLabel} (${ops.length} schema change(s), ${highRisk.length} high-risk)</summary>`
+      : `<summary>Database Preflight — ${engineLabel} (${preflightReport ? "No schema comparison performed" : "comparison unavailable"})</summary>`,
     "",
     `- **Target Engine**: ${engineLabel}`,
-    `- **Schema Operations**: ${ops.length} total (${highRisk.length} high, ${mediumRisk.length} medium)`,
+    "- **Scope**: captured metadata only. Excludes row changes and objects outside capture coverage.",
   ];
+  if (changeSet) {
+    const captureLabel = (value: typeof before, fallback: string) =>
+      value ? `${value.capturedAt} (\`${value.fingerprint}\`)` : `\`${fallback}\``;
+    const state = review ? review.completed ? "Completed" : `Draft (${review.pending} pending)` : "Historical comparison";
+    lines.push(
+      `- **Review**: ${state}`,
+      `- **Before**: ${captureLabel(before, changeSet.beforeSnapshotId)}`,
+      `- **After**: ${captureLabel(after, changeSet.afterSnapshotId)}`,
+      `- **Schema Operations**: ${ops.length} total (${highRisk.length} high, ${mediumRisk.length} medium)`,
+    );
+  } else if (after) {
+    lines.push(`- **Snapshot**: ${after.capturedAt} (\`${after.fingerprint}\`)`);
+  }
 
   if (preflightReport) {
     lines.push(
       `- **Preflight Review**: ${preflightReport.tableCount} tables inspected, ${warnings.length} warning(s), ${preflightReport.findings.length} total finding(s)`,
     );
   }
+
+  if (changeSet && !preflightReport) lines.push("- **Preflight Review**: unavailable");
 
   if (ops.length > 0) {
     lines.push("", "#### Schema Changes");
@@ -205,14 +256,13 @@ export function buildModelMigrationEvidenceMarkdown({
     }
   }
 
-  lines.push(
+  if (changeSet) lines.push(
     "",
     "#### Verification Checklist",
     statusMark(backfillStatus, "Data backfill"),
     statusMark(rollbackStatus, "Migration rollback"),
-    "",
-    "</details>",
   );
+  lines.push("", "</details>");
 
   return lines.join("\n");
 }
