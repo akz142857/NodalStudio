@@ -6364,6 +6364,8 @@ export const zhCN = {
   "terminal.localProfiles.title": "本地终端配置",
   "terminal.localProfiles.manage": "管理本地终端配置…",
   "terminal.localProfiles.addNew": "新建本地配置",
+  "terminal.localProfiles.edit": "编辑本地配置",
+  "terminal.localProfiles.nameLabel": "名称（必填）",
   "terminal.localProfiles.open": "打开",
   "terminal.localProfiles.shellLabel": "Shell",
   "terminal.localProfiles.defaultShell": "系统默认 Shell",
