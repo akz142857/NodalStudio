@@ -12,13 +12,14 @@ import "../model-export-dialog.css";
 import "./migration-evidence.css";
 
 type Evidence = Awaited<ReturnType<typeof prepareEvidence>>;
+type ReloadReview = { onReloadReview?: () => void };
 
-export function ReviewMigrationEvidence({ disabled, ...input }:
-  Omit<Extract<EvidenceSource, { kind: "review" }>, "kind"> & { disabled?: boolean }) {
-  return <MigrationEvidence input={{ kind: "review", ...input }} disabled={disabled} />;
+export function ReviewMigrationEvidence({ disabled, onReloadReview, ...input }:
+  Omit<Extract<EvidenceSource, { kind: "review" }>, "kind"> & { disabled?: boolean } & ReloadReview) {
+  return <MigrationEvidence input={{ kind: "review", ...input }} disabled={disabled} onReloadReview={onReloadReview} />;
 }
 
-export function MigrationEvidence({ input, disabled }: { input: EvidenceSource; disabled?: boolean }) {
+export function MigrationEvidence({ input, disabled, onReloadReview }: { input: EvidenceSource; disabled?: boolean } & ReloadReview) {
   const { activeTask } = useActiveTask();
   const visible = useContext(WorkspaceVisibleContext);
   const reason = unavailableReason(input);
@@ -27,18 +28,18 @@ export function MigrationEvidence({ input, disabled }: { input: EvidenceSource; 
     input.kind === "review" && input.data?.revision, input.kind === "history" && input.changeSet.id,
     activeTask && evidenceTaskSession(activeTask),
   ]);
-  return <EvidenceAction key={scope} input={input} disabled={!visible || disabled} reason={reason} />;
+  return <EvidenceAction key={scope} input={input} disabled={!visible || disabled} reason={reason} onReloadReview={onReloadReview} />;
 }
 
-function EvidenceAction({ input, disabled, reason }: {
+function EvidenceAction({ input, disabled, reason, onReloadReview }: {
   input: EvidenceSource; disabled?: boolean; reason: ReturnType<typeof unavailableReason>;
-}) {
-  const { t } = useI18n();
+} & ReloadReview) {
+  const { t, locale } = useI18n();
   const { activeTask, attachModelEvidence } = useActiveTask();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<Evidence>();
-  const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
+  const [notice, setNotice] = useState<{ text: string; error?: boolean; stale?: boolean }>();
   const epoch = useRef(0);
   const working = useRef(false);
   useLayoutEffect(() => () => { epoch.current++; }, []);
@@ -95,7 +96,7 @@ function EvidenceAction({ input, disabled, reason }: {
       if (!exporting) setPreview(undefined);
       const key = !exporting ? evidenceError(error)
         : action === "copy" ? "modelEvidence.copyFailed" : "modelEvidence.attachFailed";
-      setNotice({ text: t(key), error: true });
+      setNotice({ text: t(key), error: true, stale: key === "modelEvidence.stale" });
     } finally {
       if (isCurrent()) {
         working.current = false;
@@ -128,7 +129,9 @@ function EvidenceAction({ input, disabled, reason }: {
         </>}
         {notice && <p role={notice.error ? "alert" : "status"}>{notice.text}</p>}
         <div className="model-export-actions">
-          {!preview && !busy && <Button onClick={() => void perform("preview")}>{t("business.retry")}</Button>}
+          {!preview && !busy && (notice?.stale && onReloadReview
+            ? <Button onClick={() => { close(); onReloadReview(); }}>{locale === "zh-CN" ? "重新加载复核" : "Reload review"}</Button>
+            : <Button onClick={() => void perform("preview")}>{t("business.retry")}</Button>)}
           {preview && <>
             <Button disabled={busy} variant={activeTask ? "secondary" : "primary"}
               onClick={() => void perform("copy")}>{t(preflight ? "modelEvidence.preflightCopy" : "model.copyMigrationEvidence")}</Button>

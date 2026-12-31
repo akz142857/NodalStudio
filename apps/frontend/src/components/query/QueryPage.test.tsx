@@ -99,13 +99,22 @@ describe("QueryPage", () => {
     const updated = { ...original, startsAt: original.endsBefore, endsBefore: "2026-12-01T00:00:00Z", sql: "SELECT 'November';" };
     const draftOntologyLastMonth = vi.fn<NodalStudioPlatform["draftOntologyLastMonth"]>().mockResolvedValue(updated);
     const onConsumeOpenRequest = vi.fn();
-    const api = { listQueryHistory: vi.fn().mockResolvedValue([]), draftOntologyLastMonth } as unknown as NodalStudioPlatform;
+    let finish!: (rows: QueryExecutionResult) => void;
+    const executeReadonlyQuery = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>()
+      .mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const api = { listQueryHistory: vi.fn().mockResolvedValue([]), draftOntologyLastMonth, executeReadonlyQuery } as unknown as NodalStudioPlatform;
     const target = { id: entry.id, revision: entry.revision };
     saveQuerySession(reportWorkspace, { ...loadQuerySession(reportWorkspace), draft: "SELECT 7;" });
-    render(<QueryPage snapshot={reportSnapshot} platform={api} runtimeKind="desktop" onConsumeOpenRequest={onConsumeOpenRequest}
-      openRequest={{ id: 1, kind: "ontology", sourceId: original.sourceId, sql: original.sql, ontology: { target, draft: original } }}
-      ontology={{ entries: [entry], loading: false, review: vi.fn(), reload: vi.fn() }} />);
-    const sheet = screen.getByRole("dialog", { name: "Use a business definition" });
+    const page = (opening = false) => <QueryPage snapshot={reportSnapshot} platform={api} runtimeKind="desktop" onConsumeOpenRequest={onConsumeOpenRequest}
+      settings={discoverySettings()} semantics={reportSemantics} workbenchTabMode="sql"
+      openRequest={opening ? { id: 1, kind: "ontology", sourceId: original.sourceId, sql: original.sql, ontology: { target, draft: original } } : undefined}
+      ontology={{ entries: [entry], loading: false, review: vi.fn(), reload: vi.fn() }} />;
+    const view = render(page());
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    view.rerender(page(true));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => { finish(result); await Promise.resolve(); });
+    const sheet = await screen.findByRole("dialog", { name: "Use a business definition" });
     expect(within(sheet).getByText(original.sql)).toBeVisible();
     fireEvent.click(within(sheet).getByRole("button", { name: "Open in SQL Editor" }));
     expect(await within(sheet).findByText(updated.sql)).toBeVisible();
@@ -114,7 +123,11 @@ describe("QueryPage", () => {
     expect(loadQuerySession(reportWorkspace).draft).toBe("SELECT 7;");
     fireEvent.click(within(sheet).getByRole("button", { name: "Open in SQL Editor" }));
     await waitFor(() => expect(onConsumeOpenRequest).toHaveBeenCalledOnce());
+    view.rerender(page());
     expect(loadQuerySession(reportWorkspace).draft).toBe(updated.sql);
+    expect(screen.queryByRole("button", { name: "Add to AI canvas" })).toBeNull();
+    expect(screen.queryByRole("cell", { name: "1" })).toBeNull();
+    expect(executeReadonlyQuery).toHaveBeenCalledOnce();
   });
   it("keeps a project query tied to its source when sources or snapshots change", async () => {
     const mysql = { ...snapshot, database: { ...snapshot.database, databaseType: "mySql" as const } };
@@ -215,6 +228,64 @@ describe("QueryPage", () => {
     view.rerender(page("v2"));
     expect(screen.queryByRole("button", { name: "Add to AI canvas" })).toBeNull();
     expect(screen.getByText(/Earlier live result/)).toBeVisible();
+  });
+
+  it("detaches the old canvas result when opening a query and when restoring its predecessor", async () => {
+    const executeReadonlyQuery = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>()
+      .mockImplementation(({ queryId }) => Promise.resolve({ ...result, queryId }));
+    const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    saveQuerySession(reportWorkspace, { ...loadQuerySession(reportWorkspace), draft: "SELECT 1;" });
+    const page = (opening = false) => <QueryPage platform={platform} snapshot={reportSnapshot}
+      settings={discoverySettings()} semantics={reportSemantics} workbenchTabMode="sql" runtimeKind="desktop"
+      openRequest={opening ? { id: 1, kind: "saved", sql: "SELECT 2;" } : undefined} />;
+    const view = render(page());
+    const canvas = { name: "Add to AI canvas" };
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    expect(await screen.findByRole("button", canvas)).toBeVisible();
+    view.rerender(page(true));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Open" }));
+    view.rerender(page());
+    expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 2;");
+    expect(screen.queryByRole("button", canvas)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    expect(await screen.findByRole("button", canvas)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Restore previous SQL draft" }));
+    expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 1;");
+    expect(screen.queryByRole("button", canvas)).toBeNull();
+    expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["open", "restore"])("clears the previous write receipt and audit action on %s", (action) => {
+    const key = queryWorkspaceKey(snapshot.sourceId);
+    saveQuerySession(key, {
+      ...loadQuerySession(key), draft: "UPDATE orders SET id=1", previousDraft: { sql: "SELECT 2;", rowLimit: 100 },
+      outputSourceId: snapshot.sourceId, outputSnapshotId: snapshot.id, executedAt: snapshot.capturedAt,
+      writeOperationId: "write", outcome: "succeeded", message: "old write details",
+      writeExecution: {
+        queryId: "write", totalRowsAffected: 1, durationMs: 1, rolledBack: false, ddlRefreshed: false,
+        statements: [{ ...result, index: 0, sql: "UPDATE orders SET id=1", riskLevel: "medium", rowsAffected: 1 }],
+      },
+    });
+    const platform = { listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    const page = (opening = false) => <QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop"
+      onOpenWriteAudit={vi.fn()} openRequest={opening ? { id: 1, kind: "saved", sql: "SELECT 2;" } : undefined} />;
+    const view = render(page());
+    expect(screen.getByRole("button", { name: "Recent writes" })).toBeVisible();
+    if (action === "open") {
+      view.rerender(page(true));
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Open" }));
+      view.rerender(page());
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Restore previous SQL draft" }));
+    }
+    expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 2;");
+    expect(screen.queryByRole("button", { name: "Recent writes" })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Ready");
+    fireEvent.click(screen.getByRole("tab", { name: "Message" }));
+    expect(screen.getByRole("tabpanel", { name: "Message" })).not.toHaveTextContent("old write details");
+    expect(loadQuerySession(key)).toMatchObject({
+      writeExecution: undefined, writeOperationId: undefined, outputSnapshotId: undefined, executedAt: undefined,
+    });
   });
 
   it("keeps each database's draft and suppresses another database's output on remount", () => {
@@ -337,6 +408,71 @@ describe("QueryPage", () => {
     expect(splitter).toHaveAttribute("aria-valuenow", "410");
     expect(document.body).not.toHaveClass("is-resizing-query-output");
   });
+  it("keeps late rows tied to the executed SQL after editing, reopening and a blocked write", async () => {
+    let finish!: (value: QueryExecutionResult) => void;
+    const executeReadonlyQuery = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>()
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce({ ...result, queryId: "rerun" });
+    const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    const page = <QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop"
+      globalReadOnlyStatus={{ enabled: true, enforcedByPolicy: false }} />;
+    const original = "SELECT id FROM orders;";
+    const draft = "SELECT name FROM customers;";
+    const rendered = render(page);
+    const edit = (sql: string) => {
+      const editor = EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-editor")!)!;
+      act(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: sql } }));
+    };
+    edit(original);
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    edit(draft);
+    await act(async () => { finish(result); await Promise.resolve(); });
+    expect(await screen.findByRole("cell", { name: "1" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Last result · Draft edited" })).toBeVisible();
+    rendered.unmount();
+    render(page);
+    fireEvent.click(screen.getByRole("button", { name: "Last result · Draft edited" }));
+    const dialog = screen.getByRole("dialog", { name: "SQL for this result" });
+    expect(dialog).toHaveTextContent(original);
+    expect(dialog).not.toHaveTextContent(draft);
+    expect(dialog.querySelector("time")).toHaveAttribute("datetime");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent(draft);
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    expect(await screen.findByRole("button", { name: "Executed SQL" })).toBeVisible();
+    edit("UPDATE customers SET name = 'new' WHERE id = 1;");
+    expect(screen.getByRole("button", { name: "Last result · Draft edited" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "SQL editor" }), { key: "Enter", metaKey: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Write blocked");
+    expect(screen.getByRole("status")).not.toHaveTextContent("1 row");
+    fireEvent.click(screen.getByRole("tab", { name: "Results 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Last result · Draft edited" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(draft);
+    expect(executeReadonlyQuery.mock.calls.map(([input]) => input.sql)).toEqual([original, draft]);
+  });
+
+  it("labels a blocked attempt independently of the next unexecuted draft", () => {
+    const executeReadonlyQuery = vi.fn();
+    const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop"
+      globalReadOnlyStatus={{ enabled: true, enforcedByPolicy: false }} />);
+    const editor = EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-editor")!)!;
+    const edit = (sql: string) => act(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: sql } }));
+    const run = () => fireEvent.keyDown(editor.contentDOM, { key: "Enter", metaKey: true });
+    run();
+    expect(screen.getByRole("tabpanel", { name: "Message" })).toHaveTextContent("Enter a read-only");
+    edit("UPDATE orders SET id=1;");
+    expect(screen.getByRole("status")).not.toHaveTextContent("Write blocked");
+    run();
+    edit("SELECT 2;");
+    expect(screen.getByRole("status")).toHaveTextContent("Write blocked");
+    expect(screen.getByRole("tabpanel", { name: "Message" })).toHaveTextContent("Global Read-Only is on");
+    edit("");
+    run();
+    expect(screen.getByRole("status")).not.toHaveTextContent("Write blocked");
+    expect(executeReadonlyQuery).not.toHaveBeenCalled();
+  });
+
   it("runs a MySQL script in order and switches between its separate results", async () => {
     const mysql = { ...snapshot, database: { ...snapshot.database, databaseType: "mySql" as const } };
     const firstSql = "SELECT 'orders;literal' AS order_id;";
@@ -374,6 +510,10 @@ describe("QueryPage", () => {
     expect(screen.getByRole("tabpanel", { name: "Result 2" })).toBeVisible();
     expect(screen.getByRole("columnheader", { name: /goods_id/ })).toBeVisible();
     expect(screen.getByRole("status")).toHaveTextContent("1 row · 13 ms");
+    fireEvent.click(screen.getByRole("button", { name: "Executed SQL" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(secondSql);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(firstSql);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     fireEvent.click(tab1);
     expect(screen.getByRole("columnheader", { name: /order_id/ })).toBeVisible();
     expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
@@ -395,6 +535,9 @@ describe("QueryPage", () => {
     expect(executeReadonlyQuery.mock.calls.map(([input]) => input.sql)).toEqual(["SELECT 1;", "SELECT missing;"]);
     fireEvent.click(screen.getByRole("tab", { name: "Result 1" }));
     expect(screen.getByRole("columnheader", { name: /value/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Selected SQL" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("SELECT 1;");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("SELECT missing;");
   });
 
   it("cancels a batch even if Stop is pressed before the active statement registers", async () => {

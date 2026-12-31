@@ -1,9 +1,25 @@
 // Browser fixture. Only the terminal transport and host catalog are test doubles.
+import { Terminal } from "@xterm/xterm";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TerminalWorkspace } from "./components/terminal/TerminalWorkspace";
 import { I18nProvider, useI18n } from "./i18n";
 import "./styles.css";
+
+// Benchmark only. Replay the parsed OSC payload through the application's
+// registered handler without timing xterm's asynchronous byte parser or IPC.
+if (window.measureProgress) {
+  const open = Terminal.prototype.open;
+  Terminal.prototype.open = function (...args) {
+    open.apply(this, args);
+    const parser = this.parser;
+    const register = parser.registerOscHandler.bind(parser);
+    parser.registerOscHandler = (code, handler) => {
+      if (code === 9) window.progressFrame ??= handler;
+      return register(code, handler);
+    };
+  };
+}
 
 const host = {
   id: "fixture", name: "Loopback", host: "fixture", port: 22, username: "fixture",

@@ -20,6 +20,7 @@ ROOT = FRONTEND.parents[1]
 BATCH = 240
 ROUNDS = 21
 TRANSPORT = """
+window.measureProgress = true;
 window.started = window.ended = 0;
 window.startPty = async () => String(++window.started);
 window.endPty = async () => { ++window.ended; };
@@ -51,6 +52,32 @@ async ({switching, count}) => {
 """
 
 
+PROGRESS = """
+async ({count, changing}) => {
+  const width = () => document.querySelector(".terminal-tab-progress-bar")?.style.width;
+  progressFrame("4;1;48");
+  await Promise.resolve();
+  if (width() !== "48%") throw Error("Progress not initialized");
+  progressFrame("4;1;47");
+  await Promise.resolve();
+  if (width() !== "47%") throw Error("Progress not rendered");
+  const start = performance.now();
+  for (let i = 0; i < count; ++i) {
+    const changed = changing && i % 2 === 0;
+    progressFrame(changed ? "4;1;48" : "4;1;47");
+    await Promise.resolve();
+    if (changing && width() !== (changed ? "48%" : "47%")) throw Error("Dropped progress update");
+  }
+  const elapsedMs = performance.now() - start;
+  if (width() !== "47%" || started !== 16 || ended !== 0) throw Error("Wrong final state");
+  progressFrame("4;0");
+  await Promise.resolve();
+  if (width() !== undefined) throw Error("Progress not cleared");
+  return elapsedMs / count;
+}
+"""
+
+
 def baseline(base, tmp):
     archive = tmp / "base.tar"
     subprocess.run(["git", "archive", "--output", archive, base, "apps/frontend", "config"], cwd=ROOT, check=True)
@@ -77,6 +104,8 @@ def prepare(browser, source, bundle, errors):
     page.get_by_role("button", name="Tile Open Terminals into Grid", exact=True).click()
     page.wait_for_function("""document.querySelectorAll('.terminal-split-pane-box:not([hidden])').length === 16
         && document.querySelectorAll('[role=tab]').length === 1""")
+    assert page.locator(".terminal-split-canvas").first.evaluate(
+        "el => getComputedStyle(el).position === 'relative' && el.clientWidth > 0")
     return page
 
 
@@ -86,7 +115,8 @@ def run(base, tmp):
     data = {
         "baseline": subprocess.check_output(["git", "rev-parse", base], cwd=ROOT, text=True).strip(),
         "current": "working tree", "panes": 16, "eventsPerBatch": BATCH, "warmupPairs": 3,
-        "metric": "elapsed ms per mousedown including microtask flush and active state check, excluding paint and transport",
+        "repeatProgressEventsPerBatch": 6000,  # resolve sub-microsecond no-ops above clock quantization
+        "metric": "ms per mousedown or OSC 9 handler with microtask flush, excluding paint, byte parser and transport",
         "harnessSha256": hashlib.sha256((HERE / "harness.jsx").read_bytes()).hexdigest(),
         "samples": [], "summary": {},
     }
@@ -98,7 +128,7 @@ def run(base, tmp):
         data["bundleSha256"] = {name: hashlib.sha256((tmp / name / "start.js").read_bytes()).hexdigest()
                                 for name in pages}
         names = list(pages)
-        scenarios = ["repeat", "switch"]
+        scenarios = ["repeat", "switch", "progress", "changingProgress"]
         for i in range(-data["warmupPairs"], ROUNDS):
             order = names if i % 2 == 0 else names[::-1]
             sample = {"pair": i + 1, "order": order}
@@ -108,7 +138,11 @@ def run(base, tmp):
                 page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
                 sample[name] = {}
                 for kind in (scenarios if i % 4 < 2 else scenarios[::-1]):
-                    sample[name][kind] = page.evaluate(MEASURE, {"switching": kind == "switch", "count": BATCH})
+                    if kind in ("progress", "changingProgress"):
+                        count = data["repeatProgressEventsPerBatch"] if kind == "progress" else BATCH
+                        sample[name][kind] = page.evaluate(PROGRESS, {"changing": kind == "changingProgress", "count": count})
+                    else:
+                        sample[name][kind] = page.evaluate(MEASURE, {"switching": kind == "switch", "count": BATCH})
                 if errors:
                     raise RuntimeError(errors[0])
             if i >= 0:
@@ -118,6 +152,8 @@ def run(base, tmp):
         rows = data["samples"]
         before = [row["base"][kind] for row in rows]
         after = [row["current"][kind] for row in rows]
+        if statistics.median(before) <= 0 or statistics.median(after) <= 0:
+            raise RuntimeError(f"Increase batch size for {kind}: below clock resolution")
         data["summary"][kind] = {
             "baseMedianMs": statistics.median(before), "currentMedianMs": statistics.median(after),
             "pairedMedianDeltaMs": statistics.median(b - a for a, b in zip(before, after)),

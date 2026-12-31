@@ -60,9 +60,34 @@ describe("current change review", () => {
   it("requires a reason for deferral and blocks completion", async () => {
     setup(); await screen.findByText("app.payments", { selector: "h3" });
     expect(screen.getByRole("button", { name: "Defer" })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText("Reason for deferral, archival or accepted limitation"), { target: { value: "Check checkout flow" } });
+    fireEvent.change(screen.getByLabelText("Reason for deferral or archival"), { target: { value: "Check checkout flow" } });
     fireEvent.click(screen.getByRole("button", { name: "Defer" }));
     expect(screen.getByText("Check checkout flow", { selector: ".review-preview-text" })).toBeVisible();
+  });
+  it("never submits a description over a pending reason, or archives over a revised draft", async () => {
+    const { save } = setup();
+    const field = await screen.findByLabelText("Description to confirm (keep or revise)");
+    const reason = screen.getByLabelText("Reason for deferral or archival");
+    const confirm = screen.getByRole("button", { name: "Confirm this description" });
+    const archive = screen.getByRole("button", { name: "Archive statement" });
+    fireEvent.change(reason, { target: { value: "Verify billing policy" } });
+    expect(archive).toBeEnabled();
+    fireEvent.change(field, { target: { value: "Payment before ordering" } });
+    expect(confirm).toBeDisabled();
+    expect(archive).toBeDisabled();
+    expect(screen.getByText(/move or clear the reason/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Defer" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Verify billing policy");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(reason).toHaveValue("Verify billing policy");
+    expect(field).toHaveValue("Payment before ordering");
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.change(reason, { target: { value: "" } });
+    fireEvent.click(confirm);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm decision" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      action: "confirm", text: "Payment before ordering",
+    }), expect.anything()));
   });
   it("keeps a successful save separate from a failed model refresh", async () => {
     const { save, changed } = setup(); changed.mockRejectedValue(new Error("refresh failed"));
@@ -149,7 +174,7 @@ describe("current change review", () => {
   it("scopes reasons to the selected item, comparison evidence and restart separately", async () => {
     const second = { ...item, key: "other", title: "app.orders" };
     const { load } = setup();
-    const reason = "Reason for deferral, archival or accepted limitation";
+    const reason = "Reason for deferral or archival";
     fireEvent.change(await screen.findByLabelText(reason), { target: { value: "Only for payments" } });
     load.mockResolvedValue({ ...base, items: [second] });
     fireEvent.change(screen.getByLabelText("Find an item"), { target: { value: "orders" } });

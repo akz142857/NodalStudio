@@ -145,7 +145,9 @@ def serve(route, bundle):
     if url.hostname != "localhost":
         return route.abort()
     if url.path == "/":
-        css = "".join(f'<link rel="stylesheet" href="/{f.name}">' for f in bundle.glob("*.css"))
+        styles = sorted(bundle.rglob("*.css"))
+        assert styles, "No workspace stylesheet in the production bundle"
+        css = "".join(f'<link rel="stylesheet" href="/{f.relative_to(bundle)}">' for f in styles)
         return route.fulfill(content_type="text/html", body='<!doctype html><meta charset="utf-8">'
                              + css + '<div id="root" style="height:100%"></div><script type="module" src="/start.js"></script>')
     file = (bundle / url.path.lstrip("/")).resolve()
@@ -226,6 +228,23 @@ def check(browser, root, ssh, count, mode):
             "document.activeElement.closest('[data-pane-id]')?.dataset.paneId"
         ) == tracked[-1][1], "keyboard focus is still in the original active pane")
         assert page.evaluate("before.length === document.querySelectorAll('.xterm').length && before.every(node => node.isConnected)")
+        # A focused textarea alone is insufficient: opening details or resizing
+        # must not obscure the shell that will receive the next Return.
+        for width, height in [(960, 640), (1440, 850), (1700, 1000)]:
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_function("""id => {
+                const focused = document.activeElement?.closest('[data-pane-id]');
+                if (focused?.dataset.paneId !== id) return false;
+                const details = document.querySelector('.terminal-session-details');
+                const canvas = focused.closest('.terminal-split-canvas');
+                if (!details || !canvas || getComputedStyle(canvas).position !== 'relative') return false;
+                const host = focused.querySelector('.terminal-xterm-host');
+                const r = host.getBoundingClientRect();
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                return r.width >= 120 && r.height >= 36
+                    && r.right <= details.getBoundingClientRect().left + 1
+                    && host.contains(document.elementFromPoint(x, y));
+            }""", arg=tracked[-1][1])
         for i, (sid, pane, pid, transport) in enumerate(tracked):
             session = sessions[sid]
             assert not session.closed and session.proc.pid == transport and session.proc.poll() is None

@@ -63,6 +63,9 @@ it("reviews an order migration in memory, including single and batch decisions, 
   click("Complete this round");
   click("Confirm decision");
   expect(await screen.findByText("This round is complete")).toBeVisible();
+  expect(screen.getByText("0 remaining")).toBeVisible();
+  expect(screen.getByText("Changes reviewed this round (4)")).toBeVisible();
+  expect(button("All structure changes")).toBeVisible();
   click("Decision history");
   expect(await screen.findByText("Check old orders")).toBeVisible();
   click("Reset example");
@@ -74,6 +77,56 @@ it("reviews an order migration in memory, including single and batch decisions, 
   expect(getPlatform).not.toHaveBeenCalled();
   expect(renderEvidence).not.toHaveBeenCalled();
   expect(save).not.toHaveBeenCalled();
+});
+
+it("excludes deferred changes and new notes from batches, preserving individual review", async () => {
+  render(<ModelReviewExample onClose={vi.fn()} />);
+  const fee = "public.orders.shipping_fee";
+  const list = within(await screen.findByRole("complementary", { name: "Review items" }));
+  const selectFee = () => fireEvent.click(list.getByRole("button", { name: /shipping_fee/ }));
+  const reason = () => screen.getByLabelText(/Reason for deferral/);
+  selectFee();
+  click("Select this page");
+  expect(button("Mark selected structure reviewed (2)")).toBeVisible();
+  fireEvent.change(reason(), { target: { value: "Review the new rate" } });
+  expect(list.queryByLabelText("Select " + fee)).toBeNull();
+  click("Mark selected structure reviewed (1)");
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(fee);
+  click("Cancel");
+  expect(reason()).toHaveValue("Review the new rate");
+  click("Defer");
+  click("Confirm decision");
+  await list.findByText("Deferred", { selector: "small" });
+  expect(list.queryByLabelText("Select " + fee)).toBeNull();
+  click("Select this page");
+  click("Mark selected structure reviewed (1)");
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(fee);
+  click("Confirm decision");
+  await screen.findByText("Reviewed 1 / 4");
+  selectFee();
+  expect(screen.getByText(/Recorded reason.*Review the new rate/)).toBeVisible();
+  click("Mark reviewed");
+  click("Confirm decision");
+  await screen.findByText("Reviewed 2 / 4");
+});
+
+it("keeps an unsent note through a batch on other changes and saves it on individual review", async () => {
+  render(<ModelReviewExample onClose={vi.fn()} />);
+  const fee = await screen.findByRole("button", { name: /shipping_fee/ });
+  fireEvent.click(fee);
+  fireEvent.change(screen.getByLabelText(/Reason for deferral/), { target: { value: "Check billing first" } });
+  click("Select this page");
+  click("Mark selected structure reviewed (1)");
+  click("Confirm decision");
+  await screen.findByText("Reviewed 1 / 4");
+  fireEvent.click(fee);
+  expect(screen.getByLabelText(/Reason for deferral/)).toHaveValue("Check billing first");
+  click("Mark reviewed");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Check billing first");
+  click("Confirm decision");
+  await screen.findByText("Reviewed 2 / 4");
+  click("Decision history");
+  expect(await screen.findByText("Check billing first")).toBeVisible();
 });
 
 it("keeps the whole-round progress while searching for a changed default and resets drafts", async () => {

@@ -276,7 +276,7 @@ describe("App schema changes", () => {
       pendingCount: 1, impactCount: 1, structureCount: 0, total: 1, nextCursor: null, events: [],
       items: [{
         key: `ontology:${original.id}`, kind: "ontology", title: original.definition.name, object: null,
-        reason: "ontologyBindingChanged", evidence: "evidence", status: "open", note: "", actions: ["confirmOntology"],
+        reason: "ontologyBindingChanged", evidence: "evidence", status: "open", note: "", actions: ["confirmOntology", "defer"],
         before: { definition: original.definition },
         after: { definitionId: original.id, snapshotId, impacts: original.impacts, sample, verification: {
           id: "verified", snapshotId, checkedAt: capturedAt, definition, basis: "Verified payment event timestamp",
@@ -307,6 +307,19 @@ describe("App schema changes", () => {
     await waitFor(() => expect(loadReview).toHaveBeenCalledWith(sourceId, expect.objectContaining({ itemKey: `ontology:${original.id}` })));
     expect(capture).toHaveBeenCalledWith(sourceId, "manual");
     const confirm = await screen.findByRole("button", { name: "Confirm Binding and Close Item" });
+    const reason = screen.getByLabelText("Reason for deferral");
+    fireEvent.click(container.querySelector(".ontology-defer summary")!);
+    fireEvent.change(reason, { target: { value: "Recheck the billing window" } });
+    fireEvent.click(container.querySelector(".ontology-defer summary")!);
+    expect(confirm).toBeDisabled();
+    expect(screen.getByText(/move or clear the deferral reason/i)).toBeVisible();
+    fireEvent.click(confirm);
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.click(container.querySelector(".ontology-defer summary")!);
+    expect(reason).toHaveValue("Recheck the billing window");
+    expect(screen.getByRole("button", { name: "Defer" })).toBeEnabled();
+    fireEvent.change(reason, { target: { value: "" } });
+    expect(confirm).toBeEnabled();
     const dialog = container.querySelector<HTMLDialogElement>(".review-dialog")!;
     dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => { dialog.open = false; };

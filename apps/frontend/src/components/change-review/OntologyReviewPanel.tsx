@@ -13,12 +13,13 @@ interface Props {
   item: ChangeReviewItem;
   snapshot?: DatabaseSnapshot;
   busy: boolean;
+  closeBlockedReason?: string;
   onVerify: (definition: PaidOrdersDefinition, basis: string) => void;
   onClose: (checkId: string) => void;
   onOpenDefinition?: (id: string) => void;
 }
 
-export function OntologyReviewPanel({ item, snapshot, busy, onVerify, onClose, onOpenDefinition }: Props) {
+export function OntologyReviewPanel({ item, snapshot, busy, closeBlockedReason, onVerify, onClose, onOpenDefinition }: Props) {
   const { t } = useI18n();
   const evidence = item.after as OntologyReviewEvidence;
   const original = (item.before as { definition: PaidOrdersDefinition }).definition;
@@ -56,8 +57,9 @@ export function OntologyReviewPanel({ item, snapshot, busy, onVerify, onClose, o
       </DefinitionEditor> : <p className="ontology-feedback">{t("ontology.reviewSnapshotRequired")}</p>}
       <OntologyReviewResult item={item} />
       {proof && current && !sameVerification ? <p className="ontology-feedback ontology-review-rerun">{t("ontology.reviewRerun")}</p> : null}
+      {proof && closeBlockedReason && <p className="ontology-feedback" role="status">{closeBlockedReason}</p>}
       {proof ? <div className="ontology-actions">
-        <Button variant={proofMatches ? "primary" : "secondary"} disabled={busy || !current || !proofMatches} onClick={() => onClose(proof.id)}>
+        <Button variant={proofMatches ? "primary" : "secondary"} disabled={busy || !current || !proofMatches || Boolean(closeBlockedReason)} onClick={() => onClose(proof.id)}>
           {t("ontology.closeReview")}
         </Button>
       </div> : null}

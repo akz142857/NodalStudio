@@ -1,16 +1,19 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ComponentProps, type ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
+import { useGitHubSyncStore } from "../../../lib/github-sync";
 import { invoke } from "../../../platform/desktop-invoke";
 import type { GitHubTaskItem } from "../../../platform/github";
 import { assertUpdateCanRestart } from "../../../platform/update-guard";
 import { changeCodeProject, pendingCodeWork } from "../code-project-change";
+import { CodeTaskDetail } from "./CodeTaskDetail";
 import { PrReviewPanel, ReviewDraftBoundary } from "./PrReviewPanel";
 import { originalUrl, requiredChecks, threadFeedback, readReview, type ReviewSnapshot, type ReviewThread } from "./pr-review";
 
 vi.mock("../../../platform/desktop-invoke", () => ({ invoke: vi.fn() }));
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); useGitHubSyncStore.getState().resetAll(); vi.resetAllMocks(); });
 
 const item: GitHubTaskItem = {
   host: "github.com", owner: "org", repo: "test", number: 22, kind: "pr", title: "Fix", isDraft: false,
@@ -41,7 +44,7 @@ const snapshot: ReviewSnapshot = {
   },
 };
 const props: ComponentProps<typeof PrReviewPanel> = {
-  item, accountId: "account", matched: true, offline: false, onChanged: vi.fn(), onRequestFix: vi.fn(), openExternal: vi.fn(),
+  item, checks: [], accountId: "account", matched: true, offline: false, onChanged: vi.fn(), onRequestFix: vi.fn(), openExternal: vi.fn(),
 };
 
 function Wrapper({ children }: { children: ReactNode }) {
@@ -56,6 +59,121 @@ async function openPanel(data = snapshot) {
   await screen.findByText("Conflicting changes");
   return view;
 }
+
+function reviewWithCheck(conclusion: string): ReviewSnapshot {
+  return { ...snapshot, pull: { ...snapshot.pull, baseRef: null, statusCheckRollup: { contexts: {
+    totalCount: 1, nodes: [{ name: "frontend", status: "COMPLETED", conclusion, state: null, isRequired: true }],
+  } } } };
+}
+
+it("withdraws a passed requirement when Refresh reports a failure on the same PR commit", async () => {
+  const detail = (conclusion: string) => ({
+    item: { ...item, checkState: conclusion }, accountId: "account", body: "Review", hasHiddenHtmlComments: false,
+    comments: [], linkedPrs: [], fetchedAt: new Date().toISOString(), fromCache: false,
+    checks: [{ name: "frontend", status: "completed", conclusion, detailsUrl: null }],
+  });
+  vi.mocked(invoke).mockResolvedValueOnce(detail("success")).mockResolvedValueOnce(reviewWithCheck("SUCCESS"))
+    .mockResolvedValueOnce(detail("failure")).mockResolvedValueOnce(reviewWithCheck("SUCCESS"))
+    .mockResolvedValueOnce(reviewWithCheck("FAILURE"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  render(<QueryClientProvider client={client}>
+    <CodeTaskDetail item={item} accountId="account" onBackToFiles={vi.fn()} onStartWork={vi.fn()}
+      onContinueWork={vi.fn()} onReviewPrInCode={vi.fn()} onSendToAgent={vi.fn()}
+      onOpenDraftPr={vi.fn()} onOpenReviewSummary={vi.fn()} onCleanWorktree={vi.fn()} />
+  </QueryClientProvider>, { wrapper: Wrapper });
+  fireEvent.click(await screen.findByText("Check on GitHub"));
+  expect(await screen.findByText("1 of 1 passed")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Checks failing")).toBeVisible();
+  expect(screen.queryByText("1 of 1 passed")).toBeNull();
+  expect(screen.getByText(/CI results changed/)).toBeVisible();
+  fireEvent.click(screen.getByText("Refresh reviews"));
+  expect(await screen.findByText(/CI results changed/)).toBeVisible();
+  expect(screen.queryByText("1 of 1 passed")).toBeNull();
+  fireEvent.click(screen.getByText("Refresh reviews"));
+  expect(await screen.findByText("0 of 1 passed")).toBeVisible();
+  expect(screen.queryByText(/CI results changed/)).toBeNull();
+  expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+    "github_get_task_detail", "github_review_snapshot", "github_get_task_detail", "github_review_snapshot", "github_review_snapshot",
+  ]);
+});
+
+it("binds even a late review read to its check runs, independent of their order and optional failures", async () => {
+  const required = { name: "frontend", runId: "10", status: "completed", conclusion: "success", detailsUrl: null };
+  const optional = { ...required, name: "extra", runId: "11", conclusion: "failure" };
+  const unchanged = { ...props, item: { ...item, checkState: "failure" } };
+  let resolve!: (value: ReviewSnapshot) => void;
+  const pending = new Promise<ReviewSnapshot>(done => { resolve = done; });
+  vi.mocked(invoke).mockReturnValueOnce(pending).mockResolvedValueOnce(reviewWithCheck("SUCCESS"));
+  const view = render(<PrReviewPanel {...unchanged} checks={[required, optional]} />, { wrapper: Wrapper });
+  fireEvent.click(screen.getByText("Check on GitHub"));
+  const rerun = { ...required, runId: "12" };
+  view.rerender(<PrReviewPanel {...unchanged} checks={[rerun, optional]} />);
+  await act(async () => { resolve(reviewWithCheck("SUCCESS")); await pending; });
+  expect(screen.getByText(/CI results changed/)).toBeVisible();
+  expect(screen.getByText("Conflicting changes")).toBeVisible();
+  expect(screen.getByText("Review required")).toBeVisible();
+  expect(screen.queryByText(/BLOCKED|Required check details|1 of 1 passed/)).toBeNull();
+  fireEvent.click(screen.getByText("Refresh reviews"));
+  expect(await screen.findByText("1 of 1 passed")).toBeVisible();
+  expect(screen.getByText(/BLOCKED/)).toBeVisible();
+  view.rerender(<PrReviewPanel {...unchanged} checks={[optional, rerun]} />);
+  expect(screen.getByText("1 of 1 passed")).toBeVisible();
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it.each(["checks", "rollup", "both"])("preserves non-CI conditions when %s contain same-named required and optional jobs", async source => {
+  const success = { name: "build", runId: "11", status: "completed", conclusion: "success", detailsUrl: null };
+  const failure = { ...success, runId: "12", conclusion: "failure" };
+  const required = { name: "build", status: "COMPLETED", conclusion: "SUCCESS", state: null, isRequired: true };
+  const optional = { ...required, isRequired: false, conclusion: "FAILURE" };
+  const nodes = source === "checks" ? [required] : [required, optional];
+  const data: ReviewSnapshot = { ...snapshot, pull: { ...snapshot.pull,
+    baseRef: { branchProtectionRule: { ...snapshot.pull.baseRef!.branchProtectionRule!, requiredStatusCheckContexts: ["build"] } },
+    statusCheckRollup: { contexts: { totalCount: nodes.length, nodes } },
+  } };
+  vi.mocked(invoke).mockResolvedValue(data);
+  render(<PrReviewPanel {...props} checks={source === "rollup" ? [failure] : [success, failure]} />, { wrapper: Wrapper });
+  for (const action of ["Check on GitHub", "Refresh reviews"]) {
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(await screen.findByText(/CI checks share a name/)).toBeVisible();
+    expect(screen.queryByText(/CI results changed|BLOCKED|Required check details|1 of 1 passed|build · SUCCESS/)).toBeNull();
+    expect(screen.getByText(item.headSha!.slice(0, 12))).toBeVisible();
+    expect(screen.getByText("Review required · Minimum 2")).toBeVisible();
+    expect(screen.getByText("Conflicting changes")).toBeVisible();
+    expect(screen.getByText("Protected")).toBeVisible();
+    expect(screen.getByText("Unresolved", { selector: "dt" }).nextElementSibling).toHaveTextContent("1");
+    expect(screen.getByText("Reply to thread")).toBeEnabled();
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Open on GitHub" }));
+  expect(props.openExternal).toHaveBeenCalledWith(item.url);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("keeps an editable reply and never replays a write across same-head CI reruns", async () => {
+  const view = await openPanel(reviewWithCheck("SUCCESS"));
+  fireEvent.click(screen.getByText("Reply to thread"));
+  const field = screen.getByRole("textbox");
+  fireEvent.change(field, { target: { value: "Still drafting" } });
+  // The aggregate can stay pending while an individual job changes.
+  const check = { name: "frontend", status: "completed", conclusion: "failure", detailsUrl: null };
+  view.rerender(<PrReviewPanel {...props} checks={[check]} />);
+  expect(screen.queryByText("1 of 1 passed")).toBeNull();
+  expect(field).toHaveValue("Still drafting");
+  expect(field).not.toHaveAttribute("readonly");
+  fireEvent.change(field, { target: { value: "Updated after rerun" } });
+  fireEvent.click(screen.getByText("Preview"));
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  vi.mocked(invoke).mockReturnValueOnce(pending).mockResolvedValueOnce(reviewWithCheck("SUCCESS"));
+  fireEvent.click(screen.getByText("Confirm on GitHub"));
+  view.rerender(<PrReviewPanel {...props} checks={[{ ...check, conclusion: "success" }]} />);
+  await act(async () => { finish(); await pending; });
+  expect(await screen.findByText("GitHub confirmed the action.")).toBeVisible();
+  const writes = vi.mocked(invoke).mock.calls.filter(([name]) => name === "github_submit_review_action");
+  expect(writes).toHaveLength(1);
+  expect(writes[0][1]).toMatchObject({ action: { kind: "reply", threadId: thread.id, body: "Updated after rerun" } });
+});
 
 it("identifies the original revision and forwards only selected complete feedback", async () => {
   await openPanel();

@@ -10,8 +10,8 @@ import {
 
 export const TERMINAL_WORKSPACE_LAYOUT_KEY = "nodalstudio:terminal:workspace-layout-v1";
 const CURRENT_VERSION = 1;
-const MAX_PERSISTED_TABS = 32;
-const MAX_PERSISTED_PANES = 64;
+export const MAX_PERSISTED_TABS = 32;
+export const MAX_PERSISTED_PANES = 64;
 
 interface PersistedPaneIntent {
   paneId: string;

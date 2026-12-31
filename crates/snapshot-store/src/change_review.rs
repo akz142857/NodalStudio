@@ -523,12 +523,25 @@ impl LocalSnapshotStore {
                     ));
                 }
                 for key in &request.item_keys {
-                    let i = current.items.iter().find(|i| &i.key == key && i.kind == "structure" && i.status != "resolved" && i.actions.iter().any(|a| a == "seen"))
-                        .ok_or_else(|| conflict("Batch review only accepts unresolved structure changes from this revision."))?;
-                    if i.risk == Some(RiskLevel::High) {
-                        return Err(conflict("Review high-risk changes individually."));
+                    let Some(item) = current.items.iter().find(|item| {
+                        &item.key == key
+                            && item.kind == "structure"
+                            && item.status == "open"
+                            && item.actions.iter().any(|action| action == "seen")
+                    }) else {
+                        return Err(conflict(
+                            "Batch review only accepts open structure changes. Review deferred items individually.",
+                        ));
+                    };
+                    if !matches!(
+                        item.risk,
+                        Some(RiskLevel::Low | RiskLevel::Medium | RiskLevel::Informational)
+                    ) {
+                        return Err(conflict(
+                            "Review high-risk or unclassified changes individually.",
+                        ));
                     }
-                    batch.push(i.clone());
+                    batch.push(item.clone());
                 }
             } else if request.action == "restore" {
                 let i = item
@@ -2401,6 +2414,37 @@ mod tests {
         assert_eq!(selected.pending_count, general.pending_count);
         assert_eq!(selected.total, 1);
         assert_eq!(selected.workspace.items[0].key, key);
+    }
+
+    #[tokio::test]
+    async fn deferred_structure_requires_an_individual_decision() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let w = many_changes(&store).await;
+        let mut changes = w.items.iter().filter(|i| i.kind == "structure");
+        let first = changes.next().unwrap();
+        let second = changes.next().unwrap();
+        let deferred = action(&store, &w, "defer", Some(first), "Check billing").await;
+        let mut batch = request(&deferred, "seenBatch", None, "");
+        batch.item_keys = vec![second.key.clone(), first.key.clone()];
+        assert!(store.apply_change_review(&batch).await.is_err());
+        let unchanged = store.change_review(w.source_id).await.unwrap();
+        assert_eq!(unchanged.revision, deferred.revision);
+        let item = unchanged.items.iter().find(|i| i.key == first.key).unwrap();
+        assert_eq!(item.status, "deferred");
+        assert_eq!(item.note, "Check billing");
+        let reviewed = action(&store, &unchanged, "seen", Some(item), "").await;
+        assert!(
+            reviewed
+                .items
+                .iter()
+                .any(|i| i.key == first.key && i.status == "resolved")
+        );
+        assert!(
+            reviewed
+                .items
+                .iter()
+                .any(|i| i.key == second.key && i.status == "open")
+        );
     }
 
     #[tokio::test]

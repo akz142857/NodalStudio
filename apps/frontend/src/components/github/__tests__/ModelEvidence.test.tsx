@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodalStudioPlatform, SchemaChangeSet } from "../../../platform";
 import type { ChangeReviewWorkspace as ChangeReviewData } from "../../../platform/change-review-types";
@@ -247,6 +247,26 @@ describe("Model migration evidence completeness and error handling", () => {
     fireEvent.click(await copy());
     expect(await screen.findByRole("alert")).toHaveTextContent("changed");
     expect(writeText).toHaveBeenCalledTimes(2);
+  });
+
+  it("reloads the review after a stale preview without copying or silently changing the preview", async () => {
+    const platform = source();
+    render(<ChangeReviewWorkspace platform={platform as unknown as NodalStudioPlatform}
+      sourceId={reportSnapshot.sourceId} snapshot={reportSnapshot}
+      revision={sampleReviewData.revision} onChanged={vi.fn()} onLocate={vi.fn()} />);
+    const modal = await preview();
+    const copyButton = await copy();
+    platform.getChangeReview.mockResolvedValue({ ...sampleReviewData, revision: "updated", pendingCount: 1 });
+    fireEvent.click(copyButton);
+    expect(await within(modal).findByRole("alert")).toHaveTextContent("changed");
+    expect(within(modal).queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(within(modal).getByRole("button", { name: "Reload review" }));
+    expect(await screen.findByText("1 remaining")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    const fresh = await preview();
+    await copy();
+    expect(fresh).toHaveTextContent("Draft (1 pending)");
   });
 
   it("keeps the comparison, its checkout and text after appending single-snapshot preflight", async () => {

@@ -17,6 +17,7 @@ import { clearSavedTerminalWorkspaceLayout, loadTerminalWorkspaceLayout } from "
 
 const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
+const terminalLines = vi.hoisted(() => [] as string[]);
 const terminalKey = vi.hoisted(() => [] as Array<(key: { key: string; domEvent: KeyboardEvent }) => void>);
 const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => boolean>);
 const directoryReports = vi.hoisted(() => [] as Array<(payload: string) => boolean>);
@@ -35,12 +36,13 @@ vi.mock("@xterm/xterm", () => {
     onTerminalData?: (data: string) => void;
     unicode = { activeVersion: "6" };
     modes = { bracketedPasteMode: false };
+    index = terminalOptions.length;
     buffer = {
       get normal() { return this.active; },
       active: {
         type: "normal", viewportY: 0, baseY: 0, cursorX: 0, cursorY: 0, length: 1,
         getLine: (row: number) => row === 0 && terminalMenuFixture.screen
-          ? { length: 0, isWrapped: false, translateToString: () => terminalMenuFixture.line }
+          ? { length: 0, isWrapped: false, translateToString: () => terminalLines[this.index] ?? terminalMenuFixture.line }
           : undefined,
         getNullCell: () => undefined,
       },
@@ -195,6 +197,7 @@ afterEach(() => {
   clearSavedTerminalWorkspaceLayout();
   terminalOptions.length = 0;
   terminalInput.length = 0;
+  terminalLines.length = 0;
   terminalKey.length = 0;
   keyboardHandlers.length = 0;
   directoryReports.length = 0;
@@ -252,6 +255,132 @@ describe("TerminalWorkspace", () => {
     await act(() => { resolve("/late"); return Promise.resolve(); });
     expect(second).toHaveAttribute("aria-selected", "true");
     expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["Split Right", "ArrowRight", "ArrowDown"],
+    ["Split Down", "ArrowDown", "ArrowRight"],
+  ])("keeps keyboard resizing bound to the current %s split and its original shells", async (split, move, ignore) => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: split }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    const handle = screen.getByRole("separator", { name: "Resize split pane" });
+    fireEvent.keyDown(handle, { key: ignore });
+    expect(handle).toHaveAttribute("aria-valuenow", "50");
+    fireEvent.keyDown(handle, { key: move });
+    expect(handle).toHaveAttribute("aria-valuenow", "55");
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(handle).toHaveAttribute("aria-valuenow", "50");
+    expect(mocks.kill).not.toHaveBeenCalled();
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops even queued broadcasts on zoom and requires a new opt-in after restoring the grid", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    const toggle = () => screen.getByRole("button", { name: /Toggle Broadcast Sync/ });
+    const zoom = () => act(() => {
+      keyboardHandlers[1](new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, shiftKey: true }));
+    });
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    let finish!: () => void;
+    mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    act(() => terminalInput[1]("q"));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    zoom();
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    zoom();
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    await act(() => { finish(); return Promise.resolve(); });
+    expect(mocks.write.mock.calls.map(([id]) => id)).toEqual(["session-2"]);
+    fireEvent.click(toggle());
+    await act(() => { terminalInput[1]("b"); return Promise.resolve(); });
+    await waitFor(() => expect(mocks.write.mock.calls.map(([id]) => id))
+      .toEqual(["session-2", "session-2", "session-1"]));
+  });
+
+  it("drops Return already queued at a slow recipient when zoom ends the original broadcast", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    const toggle = () => screen.getByRole("button", { name: /Toggle Broadcast Sync/ });
+    const zoom = () => act(() => {
+      keyboardHandlers[1](new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, shiftKey: true }));
+    });
+    fireEvent.click(toggle());
+    let finish!: () => void;
+    mocks.write.mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const sent = () => mocks.write.mock.calls.map(([id, bytes]) => [id, inputText(bytes)]);
+    await act(() => { terminalInput[1]("x"); return Promise.resolve(); });
+    await act(() => { terminalInput[1]("\r"); return Promise.resolve(); });
+    expect(sent()).toEqual([["session-2", "x"], ["session-1", "x"], ["session-2", "\r"]]);
+    zoom();
+    zoom();
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    await act(() => { terminalInput[1]("y"); return Promise.resolve(); });
+    await act(() => { finish(); return Promise.resolve(); });
+    expect(sent().filter(([id]) => id === "session-1")).toEqual([["session-1", "x"], ["session-1", "y"]]);
+  });
+
+  it.each(["first", "last", "source", "queued prompt", "write failure"])("guards all recipients when a pane cannot receive input (%s)", async issue => {
+    terminalMenuFixture.screen = true;
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    for (let count = 2; count <= 3; count++) {
+      fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(count));
+    }
+    const toggle = () => screen.getByRole("button", { name: /Toggle Broadcast Sync/ });
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    const send = (value: string) => act(() => { terminalInput[2](value); return Promise.resolve(); });
+    if (issue === "queued prompt") {
+      let first!: () => void;
+      let last!: () => void;
+      mocks.write.mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(() => new Promise<void>(resolve => { first = resolve; }))
+        .mockImplementationOnce(() => new Promise<void>(resolve => { last = resolve; }));
+      await send("x");
+      await send("y");
+      terminalLines[0] = "Password:";
+      await act(() => { first(); return Promise.resolve(); });
+      await act(() => { last(); return Promise.resolve(); });
+    } else if (issue === "write failure") {
+      mocks.write.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("write interrupted"));
+      await send("x");
+    } else {
+      terminalLines[issue === "first" ? 0 : issue === "last" ? 1 : 2] = "Password:";
+      await send("x");
+    }
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    terminalLines.length = 0;
+    await send("\r");
+    const sent = mocks.write.mock.calls.map(([id, bytes]) => [id, inputText(bytes)]);
+    expect(sent.filter(([, text]) => text === "\r")).toEqual([["session-3", "\r"]]);
+    if (issue === "queued prompt") {
+      expect(sent.filter(([id]) => id !== "session-3")).toEqual([["session-1", "x"], ["session-2", "x"]]);
+    } else if (issue !== "write failure") {
+      expect(sent).toEqual([["session-3", "x"], ["session-3", "\r"]]);
+    }
+    if (issue === "source") {
+      fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+      expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    } else {
+      expect(screen.getByText(/Broadcast stopped.*check all panes/i)).toBeVisible();
+    }
   });
 
   it("cancels pending broadcast when the group moves to a new grid", async () => {
@@ -1430,6 +1559,29 @@ describe("TerminalWorkspace", () => {
     expect(screen.getAllByRole("tab")).toHaveLength(4);
     expect(remote).toHaveAttribute("aria-pressed", "false");
     expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it("keeps SSH login interactive but outside broadcast until confirmed, including after state loss", async () => {
+    const { mocks, emit } = await launchSshForReconnect(true);
+    act(() => emit({ kind: "connectionState", state: "unverified" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tile Open Terminals into Grid" }));
+    const toggle = () => screen.getByRole("button", { name: /Toggle Broadcast Sync/ });
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    await act(() => { terminalInput[1]("q"); return Promise.resolve(); });
+    expect(mocks.write.mock.calls.map(([id]) => id)).toEqual(["ssh-home-1"]);
+    act(() => emit({ kind: "connectionState", state: "active" }));
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    act(() => emit({ kind: "connectionState", state: "unverified" }));
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    act(() => emit({ kind: "connectionState", state: "active" }));
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
   });
 
   it("keeps an unverified SSH login out of the connected host count", async () => {

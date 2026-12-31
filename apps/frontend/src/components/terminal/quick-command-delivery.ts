@@ -16,6 +16,7 @@ export function prepareQuickCommand(
   contextFor: (paneId: string) => QuickCommandContext,
   productionHosts: ReadonlySet<string>,
   api: TerminalPlatform,
+  stopUnsafeBroadcast: (paneId: string) => void,
 ) {
   const sync = syncStore.getState();
   const group = sync.groups.find((item) => item.memberPaneIds.includes(sourceId));
@@ -63,14 +64,17 @@ export function prepareQuickCommand(
       const source = panes[0].controller;
       if (!source?.writeRawInput?.(payload(source), () => {
         if (!sameGroup() || source.isInputPaused?.()) return;
-        for (const target of panes.slice(1)) {
-          const ctrl = target.controller;
-          if (!current(target) || !ctrl?.canSendQuickCommand?.(execute)
-            || (needsBrackets && !ctrl.isBracketedPasteEnabled?.())) {
-            syncStore.getState().setPaneIsolated(target.id, true);
-            continue;
+        const mirrors = panes.slice(1);
+        if (mirrors.some(target => !current(target) || !target.controller?.canSendQuickCommand?.(execute)
+          || (needsBrackets && !target.controller.isBracketedPasteEnabled?.()))) {
+          stopUnsafeBroadcast(sourceId);
+          return;
+        }
+        for (const { controller } of mirrors) {
+          if (!controller?.writeRawInput?.(payload(controller), undefined, sameGroup)) {
+            if (sameGroup()) stopUnsafeBroadcast(sourceId);
+            return;
           }
-          ctrl.writeRawInput?.(payload(ctrl));
         }
       })) return "busy";
       // The next edit or Return belongs to the private draft as well.

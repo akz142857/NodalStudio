@@ -2,7 +2,7 @@ import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n, useEventTranslator } from "../../i18n";
 import type { DatabaseType, NodalStudioPlatform, QueryExecutionResult } from "../../platform";
 import type { TableSort } from "../../platform/table-data-preferences";
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
 import { CellValueInspector } from "./CellValueInspector";
 import { isJsonLikeCell } from "./cell-value-inspector";
@@ -52,8 +52,9 @@ type ColumnSort = {
 
 export type QueryRowChangeState = "insert" | "update" | "delete";
 
-export const QueryResultGrid = memo(function QueryResultGrid({ result, platform, dialect, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
+export const QueryResultGrid = memo(function QueryResultGrid({ result, resultScope, platform, dialect, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result?: QueryExecutionResult;
+  resultScope?: ReactNode;
   platform?: NodalStudioPlatform;
   dialect?: DatabaseType;
   columnSort?: ColumnSort;
@@ -74,7 +75,7 @@ export const QueryResultGrid = memo(function QueryResultGrid({ result, platform,
   if (!result) return <EmptyState className="query-empty-state" icon={<ActionIcon name="grid" />} title={bt("business.yourResultsAppearHere")} description={bt("business.runAQueryToInspectItsResult")} />;
   const queryWidths = layout.scope === scope ? layout.widths : {};
   return <ResultGrid key={scope} result={result} platform={platform} dialect={dialect ?? statementTable?.dialect} columnSort={columnSort} columnComments={columnComments} statementTable={statementTable} scrollRef={scrollRef}
-    tableRowOffset={tablePage?.rowOffset} focusRowIndex={focusRowIndex}
+    resultScope={resultScope} tableRowOffset={tablePage?.rowOffset} focusRowIndex={focusRowIndex}
     rowStates={rowStates} rowStatusLabels={rowStatusLabels} onActiveRowChange={onActiveRowChange} onRowDoubleClick={onRowDoubleClick}
     columnWidths={result.columns.map(({ name }, index) => tableColumnWidths ? tableColumnWidths.widths.get(name) : queryWidths[index])}
     resizeColumn={(index, width) => {
@@ -84,8 +85,9 @@ export const QueryResultGrid = memo(function QueryResultGrid({ result, platform,
     saveColumnWidth={tableColumnWidths && ((index, width) => tableColumnWidths.save(result.columns[index].name, width))} />;
 });
 
-function ResultGrid({ result, platform, dialect, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
+function ResultGrid({ result, resultScope, platform, dialect, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result: QueryExecutionResult; platform?: NodalStudioPlatform; dialect?: DatabaseType; columnSort?: ColumnSort;
+  resultScope?: ReactNode;
   columnComments?: ReadonlyMap<string, string | null>;
   columnWidths: (number | undefined)[]; resizeColumn: (column: number, width: number) => void;
   saveColumnWidth?: (column: number, width: number) => void;
@@ -203,7 +205,12 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   return (
     <div className="query-result-frame">
     <div className="query-result-tools" role="group" aria-label={bt("business.resultActions")}>
-      <div className="query-result-context"><span className="query-result-count">{formatNumber(result.rows.length)} {result.rows.length === 1 ? bt("businessExtra.row") : bt("business.rows")}</span>{tableRowOffset !== undefined ? <span className="query-result-scope">{bt("tableData.currentPage")}</span> : !columnSort && <span className="query-result-scope">{bt("business.currentResultAllPages")}</span>}{result.truncated ? <span className="query-result-limit">{bt("business.resultLimitReached")}</span> : null}</div>
+      <div className="query-result-context">
+        <span className="query-result-count">{formatNumber(result.rows.length)} {result.rows.length === 1 ? bt("businessExtra.row") : bt("business.rows")}</span>
+        {resultScope ?? (tableRowOffset !== undefined ? <span className="query-result-scope">{bt("tableData.currentPage")}</span>
+          : !columnSort && <span className="query-result-scope">{bt("business.currentResultAllPages")}</span>)}
+        {result.truncated ? <span className="query-result-limit">{bt("business.resultLimitReached")}</span> : null}
+      </div>
       <div className="query-result-actions">
         {selected.length ? <div className="query-selection-actions"><span aria-live="polite">{selected.length} {bt("businessExtra.selected")}</span><button type="button" aria-label={bt("business.copySelectedRows")} title={bt("business.copySelectedRowsAsJSONDisplayText")} onClick={copyRows}><ActionIcon name="copy" />{bt("business.copyDetail")}</button><button type="button" aria-label={bt("business.clearSelection")} onClick={() => setSelected([])}>{bt("business.clear")}</button></div> : null}
         <div className="query-standard-actions">

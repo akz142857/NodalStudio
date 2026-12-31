@@ -698,7 +698,7 @@ describe("terminal input boundaries", () => {
     const writes = () => writeToPty.mock.calls.map(([id, data]) =>
       [id, typeof data === "string" ? data : new TextDecoder().decode(data)]);
     const chip = () => fireEvent.click(ui.getByRole("button", { name: "Fixture" }));
-    return { active, classify, chip, writes, writeToPty, spawn };
+    return { active, first: term, classify, chip, writes, writeToPty, spawn };
   }
 
   it.each(["Insert only", "Run command"])("keeps a secret in the source pane for %s", async (action) => {
@@ -724,6 +724,18 @@ describe("terminal input boundaries", () => {
     await waitFor(() => expect(writes()).toEqual([["pane-2", "echo test\r"]]));
     finish();
     await waitFor(() => expect(writes()).toEqual([["pane-2", "echo test\r"], ["running-cli", "echo test\r"]]));
+  });
+
+  it("stops broadcast if a quick command recipient reaches a password prompt before source acknowledgement", async () => {
+    const { chip, first, writes, writeToPty } = await setup({}, true);
+    let finish!: () => void;
+    writeToPty.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    chip();
+    await waitFor(() => expect(writes()).toEqual([["pane-2", "echo test\r"]]));
+    await act(() => new Promise<void>(done => first.write("\r\nPassword: ", done)));
+    await act(() => { finish(); return Promise.resolve(); });
+    expect(ui.getByRole("button", { name: /Toggle Broadcast Sync/ })).toHaveAttribute("aria-pressed", "false");
+    expect(writes()).toEqual([["pane-2", "echo test\r"]]);
   });
 
   it("invalidates the previous risk decision after editing a parameter", async () => {

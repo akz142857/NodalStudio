@@ -23,6 +23,13 @@ function readOrigin(raw: unknown): DraftOrigin | undefined {
 
 export type QueryTab = "results" | "message" | "history" | number;
 
+// Only the result cache owns the executed SQL. Remember which editor action
+// produced these rows without retaining a second copy of the full document.
+export interface QueryResultOrigin {
+  scope: "document" | "selection" | "statement" | "explain";
+  edited: boolean;
+}
+
 export interface QuerySession {
   draft: string;
   previousDraft?: { sql: string; rowLimit: number; origin?: DraftOrigin };
@@ -35,9 +42,11 @@ export interface QuerySession {
   writeOperationId?: string;
   // A missing slot is an evicted result. Keep its index so later statement
   // numbers do not change when reopening a partially evicted batch.
-  output?: { results: (QueryExecutionResult | undefined)[]; numbered: boolean; cachedIds?: string[] };
+  output?: { results: (QueryExecutionResult | undefined)[]; numbered: boolean; cachedIds?: string[]; origin?: QueryResultOrigin };
   writeExecution?: WriteSqlExecutionResult;
-  message?: string;
+  // A blocked attempt has no database outcome. Its label belongs to this
+  // message, even if the editor selection or read-only lock changes later.
+  message?: string | { kind: "writeBlocked"; text: string };
   activeTab: QueryTab;
   rowLimit: number;
   resultHeight: number;
@@ -49,7 +58,7 @@ export interface QuerySession {
 // The editor owns the displayed rows while mounted. An inactive source or a
 // closed tab must not keep an independent strong reference after cache eviction.
 type StoredSession = QuerySession & {
-  cachedOutput?: { ids: string[]; numbered: boolean };
+  cachedOutput?: { ids: string[]; numbered: boolean; origin?: QueryResultOrigin };
 };
 
 const sessions = new Map<string, StoredSession>();
@@ -65,7 +74,7 @@ function sessionWithoutRows(session: QuerySession): StoredSession {
   return {
     ...session,
     output: undefined,
-    ...(output && { cachedOutput: { ids: queryOutputIds(output), numbered: output.numbered } }),
+    ...(output && { cachedOutput: { ids: queryOutputIds(output), numbered: output.numbered, origin: output.origin } }),
     // RETURNING rows are also referenced by the write receipt. Preserve counts
     // and notices for the summary, without retaining rows or the DDL snapshot.
     writeExecution: writeExecution && {
@@ -82,14 +91,14 @@ function sessionWithoutRows(session: QuerySession): StoredSession {
 export function openQuerySession(workspace: string, sourceId: string): QuerySession {
   const { cachedOutput, ...session }: StoredSession = loadQuerySession(workspace);
   if (!cachedOutput || session.outputSourceId !== sourceId) return session;
-  return { ...session, output: cachedQueryOutput(sourceId, cachedOutput.ids, cachedOutput.numbered) };
+  return { ...session, output: cachedQueryOutput(sourceId, cachedOutput.ids, cachedOutput.numbered, cachedOutput.origin) };
 }
 
 // Resolve rows only when the batch completes. In-flight statements must not
 // keep an independent array of large results that have already been released.
-export function cachedQueryOutput(sourceId: string, ids: string[], numbered: boolean) {
+export function cachedQueryOutput(sourceId: string, ids: string[], numbered: boolean, origin?: QueryResultOrigin) {
   const results = ids.map((id) => queryResultStore.get(sourceId, id)?.result);
-  return { results, numbered, cachedIds: ids };
+  return { results, numbered, cachedIds: ids, origin };
 }
 
 /** Once a tab falls out of the reopen list, its persisted draft is sufficient. */
