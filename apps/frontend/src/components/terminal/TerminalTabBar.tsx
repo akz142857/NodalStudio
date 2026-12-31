@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -27,6 +28,8 @@ export interface TabScopeOption {
 
 export interface TerminalTabBarProps {
   tabs: TerminalTabModel[];
+  width?: number;
+  preferVertical?: boolean;
   showShortcutBadges?: boolean;
   tabScope?: string;
   tabScopeOptions?: TabScopeOption[];
@@ -120,6 +123,8 @@ interface DragGhostState {
 
 export function TerminalTabBar({
   tabs,
+  width = Infinity,
+  preferVertical,
   showShortcutBadges,
   tabScope = "all",
   tabScopeOptions = [],
@@ -267,9 +272,61 @@ export function TerminalTabBar({
     window.addEventListener("keydown", onKey);
   }
 
+  const compact = width < 1080;
+  const narrow = width < 740;
+  const [menu, setMenu] = useState<{ anchor: HTMLButtonElement; kind: "more" | "split" }>();
+  useLayoutEffect(() => {
+    const scroller = barRef.current?.querySelector<HTMLElement>(".terminal-tabbar-scroll");
+    const tab = scroller?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!scroller || !tab) return;
+    const bounds = scroller.getBoundingClientRect();
+    const selected = tab.getBoundingClientRect();
+    if (selected.left < bounds.left) scroller.scrollLeft += selected.left - bounds.left;
+    else if (selected.right > bounds.right) scroller.scrollLeft += selected.right - bounds.right;
+  }, [activeTabId, width, tabs.length, tabScope]);
+
   const pinnedTabs = tabs.filter((tab) => tab.pinned);
   const regularTabs = tabs.filter((tab) => !tab.pinned);
   const activeSession = tabs.some((tab) => tab.id === activeTabId && tab.kind === "terminal");
+
+  function actionMenu(kind: "more" | "split") {
+    const split = kind === "split";
+    const label = t(split ? "terminal.splitActions" : "terminal.moreActions");
+    const open = menu?.kind === kind;
+    const directions = [
+      { label: t("terminal.menu.splitRight"), leading: <ActionIcon name="splitRight" />, run: onSplitRight },
+      { label: t("terminal.menu.splitDown"), leading: <ActionIcon name="splitDown" />, run: onSplitDown,
+        description: preferVertical ? t("terminal.preferVertical") : undefined },
+    ];
+    return (
+      <>
+        <button type="button" className="terminal-bar-button" disabled={split && !activeSession}
+          aria-haspopup="menu" aria-expanded={open} aria-label={label} title={label}
+          onClick={(event) => setMenu(open ? undefined : { anchor: event.currentTarget, kind })}>
+          <ActionIcon name={split ? (preferVertical ? "splitDown" : "splitRight") : "more"} />
+        </button>
+        {open && <SchemaObjectMenu anchor={menu.anchor} name={label} showName={false}
+          actions={split ? (preferVertical ? directions.reverse() : directions) : [
+            ...(onOpenCommandPalette ? [{ label: t("terminal.palette.title"), leading: <ActionIcon name="keyboard" />, run: onOpenCommandPalette }] : []),
+            ...(onTileOpenTerminals ? [{ label: t("terminal.tile.action"), leading: <ActionIcon name="grid" />, run: onTileOpenTerminals }] : []),
+            ...(onToggleQuickBar ? [{ label: t("terminal.quickCommands.toggleBar"), checked: quickBarOpen, checkbox: true, run: onToggleQuickBar }] : []),
+            ...(onToggleBroadcastForTab && !broadcastActiveCount ? [{ label: t("terminal.sync.toggleButton"), leading: <ActionIcon name="relationships" />, run: onToggleBroadcastForTab }] : []),
+            ...(narrow && onOpenRemotePorts ? [{ label: t("terminal.remotePorts.title"), leading: <ActionIcon name="tunnel" />, run: onOpenRemotePorts }] : []),
+            ...(narrow && onChangeTabScope && tabScopeOptions.length > 1 ? [{
+              label: t("terminal.scope.label"),
+              children: [{ value: "all", label: t("terminal.scope.showAll") }, ...tabScopeOptions].map(({ value, label }) =>
+                ({ label, checked: value === tabScope, run: () => onChangeTabScope(value) })),
+            }] : []),
+            ...(narrow && onOpenPreviewUrl ? visiblePreviewPorts.map(({ url }) =>
+              ({ label: t("agentsWorkspace.browserBridge.openUrlTitle", { url }), run: () => onOpenPreviewUrl(url) })) : []),
+          ]}
+          onClose={(restoreFocus) => {
+            setMenu(undefined);
+            if (restoreFocus) menu.anchor.focus({ preventScroll: true });
+          }} />}
+      </>
+    );
+  }
 
   function renderTab(tab: TerminalTabModel, index: number) {
     const digit = index + 1;
@@ -291,7 +348,7 @@ export function TerminalTabBar({
         key={tab.id}
         role="tab"
         id={`terminal-tab-${tab.id}`}
-        aria-controls={`terminal-panel-${tab.id}`}
+        aria-controls={tab.kind === "terminal" ? "terminal-shell-panel" : `terminal-panel-${tab.id}`}
         tabIndex={selected ? 0 : -1}
         aria-selected={selected}
         aria-keyshortcuts={showShortcutBadges && digit <= 9 ? "Meta+" + digit : undefined}
@@ -425,7 +482,7 @@ export function TerminalTabBar({
       role={tabs.length ? "tablist" : undefined}
       aria-label={tabs.length ? t("terminal.tabsLabel") : undefined}
     >
-      {onChangeTabScope && tabScopeOptions.length > 1 && (
+      {!narrow && onChangeTabScope && tabScopeOptions.length > 1 && (
         <div className="terminal-tab-groups" role="group" aria-label={t("terminal.scope.label")}>
           {tabScopeOptions.map(({ value, label }) => {
             const selected = tabScope === value;
@@ -448,16 +505,15 @@ export function TerminalTabBar({
           })}
         </div>
       )}
-      {pinnedTabs.length > 0 && (
-        <div className="terminal-tabbar-pinned">{pinnedTabs.map(renderTab)}</div>
-      )}
-
       <div
         className="terminal-tabbar-scroll"
         onDoubleClick={(event) => {
           if (event.target === event.currentTarget) onCreateTab();
         }}
       >
+        {pinnedTabs.length > 0 && (
+          <div className="terminal-tabbar-pinned">{pinnedTabs.map(renderTab)}</div>
+        )}
         {regularTabs.map((tab, index) => renderTab(tab, pinnedTabs.length + index))}
       </div>
 
@@ -535,7 +591,7 @@ export function TerminalTabBar({
           )}
         </div>
 
-        {onOpenPreviewUrl && visiblePreviewPorts.length > 0 && (
+        {!narrow && onOpenPreviewUrl && visiblePreviewPorts.length > 0 && (
           <div className="terminal-preview-ports" aria-label={t("agentsWorkspace.browserBridge.detectedPorts")}>
             {visiblePreviewPorts.map((entry) => (
               <button
@@ -554,7 +610,7 @@ export function TerminalTabBar({
 
         {tabs.length > 0 && (
           <>
-            {onOpenRemotePorts && (
+            {!narrow && onOpenRemotePorts && (
               <button
                 type="button"
                 className="terminal-bar-button"
@@ -565,7 +621,7 @@ export function TerminalTabBar({
                 <ActionIcon name="tunnel" />
               </button>
             )}
-            {onToggleBroadcastForTab && (
+            {(!compact || broadcastActiveCount > 0) && onToggleBroadcastForTab && (
               <button
                 type="button"
                 className="terminal-bar-button"
@@ -583,7 +639,7 @@ export function TerminalTabBar({
                 )}
               </button>
             )}
-            {onToggleQuickBar && (
+            {!compact && onToggleQuickBar && (
               <button
                 type="button"
                 className="terminal-bar-button"
@@ -596,7 +652,7 @@ export function TerminalTabBar({
                 <ActionIcon name="bolt" />
               </button>
             )}
-            {onTileOpenTerminals && (
+            {!compact && onTileOpenTerminals && (
               <button
                 type="button"
                 className="terminal-bar-button"
@@ -607,7 +663,7 @@ export function TerminalTabBar({
                 <ActionIcon name="grid" />
               </button>
             )}
-            {onOpenCommandPalette && (
+            {!compact && onOpenCommandPalette && (
               <button
                 type="button"
                 className="terminal-bar-button"
@@ -630,27 +686,29 @@ export function TerminalTabBar({
                 onClick={remoteFiles.onToggle}
               />
             )}
-            <button
-              type="button"
-              className="terminal-bar-button"
-              aria-label={t("terminal.menu.splitRight")}
-              title={t("terminal.menu.splitRight")}
-              onClick={onSplitRight}
-              disabled={!activeSession}
-            >
-              <ActionIcon name="splitRight" />
-            </button>
+            {narrow ? actionMenu("split") : <>
+              <button
+                type="button"
+                className="terminal-bar-button"
+                aria-label={t("terminal.menu.splitRight")}
+                title={t("terminal.menu.splitRight")}
+                onClick={onSplitRight}
+                disabled={!activeSession}
+              >
+                <ActionIcon name="splitRight" />
+              </button>
 
-            <button
-              type="button"
-              className="terminal-bar-button"
-              aria-label={t("terminal.menu.splitDown")}
-              title={t("terminal.menu.splitDown")}
-              onClick={onSplitDown}
-              disabled={!activeSession}
-            >
-              <ActionIcon name="splitDown" />
-            </button>
+              <button
+                type="button"
+                className="terminal-bar-button"
+                aria-label={t("terminal.menu.splitDown")}
+                title={t("terminal.menu.splitDown")}
+                onClick={onSplitDown}
+                disabled={!activeSession}
+              >
+                <ActionIcon name="splitDown" />
+              </button>
+            </>}
 
             <button
               type="button"
@@ -662,6 +720,7 @@ export function TerminalTabBar({
             >
               <ActionIcon name="search" />
             </button>
+            {compact && actionMenu("more")}
           </>
         )}
       </div>

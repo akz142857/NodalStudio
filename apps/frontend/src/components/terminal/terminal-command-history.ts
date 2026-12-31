@@ -50,6 +50,7 @@ export interface TerminalCommandOutputOptions {
 }
 
 const maxCommands = 128;
+const maxFailureMarks = 12;
 const maxWrappedRows = 128;
 const maxOscPayloadLen = 640;
 const pemExtensionBudget = 16_384;
@@ -105,12 +106,17 @@ export function createTerminalCommandHistory(
   let running: Running | undefined;
   let candidate: { path: string; point: Point } | undefined;
   const completed: Completed[] = [];
+  const failureMarks = new Set<IDecoration>();
   let firstLiveIndex = 0;
   let lastCompleted: Completed | undefined;
   let selection: { id: string; viewportY: number } | undefined;
   let highlight: IDecoration | undefined;
   let columns = term.cols;
-  let generation = 1;
+  // Only scrollback rows are immutable. Store offsets relative to the live marker
+  // so trimming earlier rows moves the result without invalidating every anchor.
+  let frozenPoints = new WeakMap<Anchor, Point>();
+  // A pane survives a reconnect, its xterm and command counter do not.
+  const historyId = crypto.randomUUID();
   let nextSeq = 0;
 
   function cursor(): Point {
@@ -132,14 +138,23 @@ export function createTerminalCommandHistory(
     return marker ? { marker, offset } : undefined;
   }
 
-  function locate({ marker, offset, invalid }: Anchor): Point | undefined {
-    if (marker.isDisposed || invalid) return;
+  function locate(anchor: Anchor): Point | undefined {
+    const { marker } = anchor;
+    if (marker.isDisposed || anchor.invalid) return;
+    let offset = anchor.offset;
+    if (offset < term.cols - 1) return { row: marker.line, column: offset };
+    const cached = frozenPoints.get(anchor);
+    if (cached) return { row: marker.line + cached.row, column: cached.column };
     const buffer = term.buffer.normal;
     for (let row = marker.line; row < marker.line + maxWrappedRows; row += 1) {
       if (!buffer.getLine(row)) return;
       const width = terminalWrappedRowWidth(buffer, row, term.cols);
-      if (offset < width) return { row, column: offset };
-      if (!buffer.getLine(row + 1)?.isWrapped) return offset === width ? { row, column: width } : undefined;
+      if (offset < width || !buffer.getLine(row + 1)?.isWrapped) {
+        if (offset > width) return;
+        // The following row also contributes to the width of a wide-glyph wrap.
+        if (row + 1 < buffer.baseY) frozenPoints.set(anchor, { row: row - marker.line, column: offset });
+        return { row, column: offset };
+      }
       offset -= width;
     }
   }
@@ -199,6 +214,21 @@ export function createTerminalCommandHistory(
     highlight?.dispose();
     highlight = undefined;
     selection = undefined;
+  }
+
+  // xterm automatically removes this decoration when its prompt marker leaves
+  // scrollback or is disposed by prune/clear. Keep navigation independent.
+  function markFailedPrompt(marker: IMarker) {
+    const mark = term.registerDecoration({ marker, layer: "bottom" });
+    if (!mark) return;
+    if (failureMarks.size >= maxFailureMarks) failureMarks.values().next().value?.dispose();
+    failureMarks.add(mark);
+    mark.onDispose(() => failureMarks.delete(mark));
+    const paint = mark.onRender(element => {
+      element.classList.add("terminal-command-failure");
+      element.setAttribute("aria-hidden", "true");
+      paint.dispose();
+    });
   }
 
   function extractRowSlice(
@@ -319,20 +349,22 @@ export function createTerminalCommandHistory(
       if (!curLine) return;
       const chunk = extractRowSlice(buffer, curLine, afterLine, row, start, end);
       tailRows.push({ text: chunk, isWrapped: curLine.isWrapped });
-      tailChars += chunk.length + (curLine.isWrapped ? 0 : 1);
+      tailChars += chunk.length + (curLine.isWrapped || row === start.row ? 0 : 1);
       tailStartRow = row;
       const startsLogicalLine = !curLine.isWrapped;
       if (tailChars > tailLimit || end.row - row >= tailLimit) {
         if (!tailExtendedForPem && (pemBase64LineRe.test(chunk.trim()) || chunk.includes("PRIVATE KEY"))) {
           tailExtendedForPem = true;
           tailLimit += pemExtensionBudget;
-        } else {
+        } else if (tailChars + head.length > maxChars || end.row - row > maxChars) {
           tailRows.length = completeTail;
           tailStartRow = completeTailRow;
           break;
         }
       }
-      if (startsLogicalLine || row === start.row) {
+      // The marker reserve is needed only when something is actually omitted.
+      // Probe through it, but retain the last complete tail that leaves room.
+      if (tailChars <= tailLimit && (startsLogicalLine || row === start.row)) {
         completeTail = tailRows.length;
         completeTailRow = row;
       }
@@ -350,10 +382,15 @@ export function createTerminalCommandHistory(
 
     const omittedRows = tailStartRow - headEndRow - 1;
     if (omittedRows <= 0) {
-      const joinSep = tailRows.length > 0 && !tailRows[0].isWrapped ? "\n" : "";
+      const joinSep = headEndRow >= start.row && tailRows.length > 0 && !tailRows[0].isWrapped ? "\n" : "";
       return { text: head + joinSep + tailParts.join("") };
     }
     const marker = `… [${omittedRows.toLocaleString()} lines omitted] …`;
+    if (!headExtendedForPem && !tailExtendedForPem && head.length + 1 + marker.length > maxChars) {
+      // Even the first complete line and marker cannot fit together.
+      const rows = end.row - start.row + 1;
+      return { text: `… [${rows.toLocaleString()} lines omitted] …`.slice(0, maxChars), omittedLines: rows };
+    }
     return {
       text: [head, marker.slice(0, maxChars), tailParts.join("")].filter(Boolean).join("\n"),
       omittedLines: omittedRows,
@@ -371,15 +408,16 @@ export function createTerminalCommandHistory(
     return extracted ? extracted.slice(0, 140) : undefined;
   }
 
-  function summarize(command: Completed): TerminalCommandSummary {
+  function summarize(command: Completed, live?: boolean): TerminalCommandSummary {
     const isNormal = term.buffer.active.type === "normal";
     const canJump = Boolean(isNormal && !command.evicted && commandMarker(command));
-    const hasLiveOutput = Boolean(isNormal && !command.evicted && !command.outputDiscarded && range(command));
+    const hasLiveOutput = live ?? Boolean(isNormal && !command.evicted && !command.outputDiscarded && range(command));
     return {
       id: command.id,
       seq: command.seq,
       commandText: command.commandText,
-      cwd: command.startCwd ?? command.segments[0]?.cwd,
+      // Later OSC 7 reports locate output segments, never the command's origin.
+      cwd: command.startCwd,
       exitCode: command.exitCode,
       startedAt: command.startedAt,
       finishedAt: command.finishedAt,
@@ -390,7 +428,7 @@ export function createTerminalCommandHistory(
     };
   }
 
-  function accept(payload: string) {
+  function accept(payload: string): "primaryPrompt" | undefined {
     if (term.buffer.active.type !== "normal" || payload.length > maxOscPayloadLen) return;
     const [event, ...args] = payload.split(";");
     const aid = args.find((arg) => arg.startsWith("aid="))?.slice(4);
@@ -398,6 +436,7 @@ export function createTerminalCommandHistory(
       if (args.includes("k=s")) return;
       discardInFlight();
       prompt = term.registerMarker();
+      return "primaryPrompt";
     } else if (event === "C" && !running) {
       const start = savePoint();
       const point = cursor();
@@ -409,7 +448,7 @@ export function createTerminalCommandHistory(
       const segments: Segment[] = start ? [{ start, cwd }] : [];
       nextSeq += 1;
       running = {
-        id: `g${generation}:c${nextSeq}`,
+        id: `${historyId}:c${nextSeq}`,
         seq: nextSeq,
         prompt,
         start,
@@ -429,16 +468,17 @@ export function createTerminalCommandHistory(
       const end = running.start && !running.start.marker.isDisposed && !running.outputDiscarded ? savePoint() : undefined;
       const finishedAt = Date.now();
       if (running.start && end) {
-        const endPoint = locate(end);
-        const trailing = running.segments.at(-1);
-        const trailingPoint = trailing ? locate(trailing.start) : undefined;
-        if (running.segments.length >= 2 && endPoint && trailingPoint && at(trailingPoint) === at(endPoint)) {
+        const trailing = running.segments.length >= 2 ? running.segments.at(-1) : undefined;
+        const endPoint = trailing && locate(end);
+        const trailingPoint = trailing && locate(trailing.start);
+        if (endPoint && trailingPoint && at(trailingPoint) === at(endPoint)) {
           // A directory change reported at the exact command end with zero output after it
           // signals an unhooked `cd -q`; mark the preceding segment ambiguous while keeping earlier hooked segments.
           running.segments[running.segments.length - 2].cwd = undefined;
         }
         lastCompleted = { ...running, start: running.start, end, exitCode: status, finishedAt };
         completed.push(lastCompleted);
+        if (status && running.prompt && !running.prompt.isDisposed) markFailedPrompt(running.prompt);
       } else {
         // Keep metadata record even when alternate screen discarded output so failure remains visible.
         const record: Completed = {
@@ -492,6 +532,8 @@ export function createTerminalCommandHistory(
   }
 
   function resize(cols: number) {
+    // A height increase alone can move formerly frozen rows back onto the screen.
+    frozenPoints = new WeakMap();
     if (cols === columns) return;
     columns = cols;
     const buffer = term.buffer.normal;
@@ -571,12 +613,10 @@ export function createTerminalCommandHistory(
     prune();
     const command = completed.find((entry) => entry.id === id);
     if (!command) return { ok: false, reason: "not_found" };
-    const summary = summarize(command);
+    const boundaries = !command.evicted && !command.outputDiscarded && term.buffer.active.type === "normal"
+      ? range(command) : undefined;
+    const summary = summarize(command, Boolean(boundaries));
     if (command.outputDiscarded) return { ok: false, reason: "discarded", summary };
-    if (command.evicted || term.buffer.active.type !== "normal") {
-      return { ok: false, reason: "evicted", summary };
-    }
-    const boundaries = range(command);
     if (!boundaries) return { ok: false, reason: "evicted", summary };
     if (options?.maxChars !== undefined) {
       const bounded = extractBoundedTextBetween(boundaries.start, boundaries.end, Math.max(0, options.maxChars));
@@ -593,13 +633,39 @@ export function createTerminalCommandHistory(
     prune();
     for (let index = completed.length - 1; index >= 0; index -= 1) {
       const command = completed[index];
+      const marker = commandMarker(command);
+      if (!marker || marker.line > row) continue;
       const bounds = range(command);
       if (!bounds) continue;
       const promptRow = command.prompt && !command.prompt.isDisposed ? command.prompt.line : bounds.start.row;
       const lastRow = bounds.end.column === 0 ? Math.max(promptRow, bounds.end.row - 1) : bounds.end.row;
       if (row >= promptRow && row <= lastRow) {
-        return summarize(command);
+        return summarize(command, true);
       }
+    }
+  }
+
+  function outputSpan(row: number, column: number, length: number) {
+    if (term.buffer.active.type !== "normal" || length < 0) return;
+    prune();
+    const start = at({ row, column });
+    const end = start + length;
+    for (let index = completed.length - 1; index >= 0; index -= 1) {
+      const command = completed[index];
+      if (!command.start || command.start.marker.line > row) continue;
+      const bounds = range(command);
+      if (!bounds || start < at(bounds.start) || end > at(bounds.end)) continue;
+      let to: Point | undefined = bounds.end;
+      for (let i = command.segments.length - 1; i >= 0; i -= 1) {
+        const segment = command.segments[i];
+        const from = segment.start === command.start ? bounds.start : locate(segment.start);
+        if (from && to && at(from) < at(to) && start >= at(from) && end <= at(to)) {
+          return { command, cwd: segment.cwd };
+        }
+        to = from;
+      }
+      // A span across a directory change belongs to the command, but not to one directory.
+      return { command, cwd: undefined };
     }
   }
 
@@ -621,7 +687,6 @@ export function createTerminalCommandHistory(
       for (const command of completed.splice(0)) disposeMarkers(command, command.end);
       firstLiveIndex = 0;
       lastCompleted = undefined;
-      generation += 1;
       resetNavigation();
       if (!options?.silent) onHistoryChange?.();
     },
@@ -661,9 +726,18 @@ export function createTerminalCommandHistory(
     },
     listCommands(): TerminalCommandSummary[] {
       prune();
-      return completed.map(summarize);
+      return completed.map(command => summarize(command));
     },
     commandAtRow,
+    commandForSelection() {
+      const selection = term.getSelectionPosition?.();
+      if (!selection) return;
+      const { start, end } = selection;
+      const length = (end.y - start.y) * term.cols + end.x - start.x;
+      if (length <= 0) return;
+      const span = outputSpan(start.y, start.x, length);
+      if (span) return { ...summarize(span.command, true), cwd: span.cwd };
+    },
     readCommandOutput,
     canCopy: () => Boolean(latestRange()),
     copyLastOutput() {
@@ -674,26 +748,7 @@ export function createTerminalCommandHistory(
     isAtPrompt: () => Boolean(prompt && !prompt.isDisposed && !running && term.buffer.active.type === "normal"),
     isCommandRunning: () => Boolean(running),
     cwdAt(row: number, column: number, length: number) {
-      if (term.buffer.active.type !== "normal") return;
-      prune();
-      const start = at({ row, column });
-      const end = start + length;
-      for (let index = completed.length - 1; index >= 0; index -= 1) {
-        const command = completed[index];
-        const bounds = range(command);
-        if (!bounds || start < at(bounds.start) || end > at(bounds.end)) continue;
-        for (let segIndex = command.segments.length - 1; segIndex >= 0; segIndex -= 1) {
-          const from = locate(command.segments[segIndex].start);
-          const to = segIndex + 1 < command.segments.length
-            ? locate(command.segments[segIndex + 1].start)
-            : bounds.end;
-          if (!from || !to) continue;
-          if (at(from) < at(to) && start >= at(from) && end <= at(to)) {
-            return command.segments[segIndex].cwd;
-          }
-        }
-        return;
-      }
+      return outputSpan(row, column, length)?.cwd;
     },
     liveCwdAt(row: number, column: number, length = 0) {
       if (term.buffer.active.type === "alternate") return running?.alternateCwd;

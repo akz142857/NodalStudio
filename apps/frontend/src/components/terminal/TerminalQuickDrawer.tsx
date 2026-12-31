@@ -39,6 +39,7 @@ export function TerminalQuickDrawer({
 }: TerminalQuickDrawerProps) {
   const { t } = useI18n();
   const colorMode = useResolvedTheme();
+  const [searchOpen, setSearchOpen] = useState(false);
   const [height, setHeight] = useState(260);
   const drawerRef = useRef<HTMLElement>(null);
   const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
@@ -55,12 +56,10 @@ export function TerminalQuickDrawer({
 
   const hostActions = useMemo<TerminalHostActions>(() => ({
     onCloseActive: onClose,
-    onSplit: () => onExpandToTerminalMode(),
-    onRenameActiveTab: NOOP,
     onCycleTab: NOOP,
     onFocusAdjacent: NOOP,
-    onToggleZoom: () => onExpandToTerminalMode(),
-  }), [onClose, onExpandToTerminalMode]);
+    onToggleZoom: NOOP,
+  }), [onClose]);
 
   const handleUpdatePane = useCallback((_id: string, patch: Partial<TerminalPaneModel>) => {
     setPane((prev) => ({ ...prev, ...patch }));
@@ -160,7 +159,12 @@ export function TerminalQuickDrawer({
           {pane.cwd && <span className="terminal-paste-meta">{pane.cwd}</span>}
         </span>
         <div className="terminal-quick-drawer-actions">
-          <Button type="button" size="small" variant="ghost" onClick={onExpandToTerminalMode}>
+          <Button type="button" size="small" variant="ghost" aria-label={t("terminal.find")}
+            aria-pressed={searchOpen} onClick={() => setSearchOpen((open) => !open)}>
+            <ActionIcon name="search" />
+          </Button>
+          <Button type="button" size="small" variant="ghost" onClick={onExpandToTerminalMode}
+            title={t("terminal.quickDrawer.separate")}>
             {t("terminal.quickDrawer.openFull")}
           </Button>
           <Button
@@ -184,7 +188,7 @@ export function TerminalQuickDrawer({
           isActive={visible}
           isSplit={false}
           isZoomed={false}
-          searchOpen={false}
+          searchOpen={visible && searchOpen}
           inlineAiOffline={inlineAiOffline}
           onOpenAiSettings={onOpenAiSettings}
           onSendToAgent={onSendToAgent}
@@ -197,7 +201,7 @@ export function TerminalQuickDrawer({
           onPaneExit={handlePaneExit}
           onClosePane={onClose}
           onRestartPane={handleRestartPane}
-          onSearchOpenChange={NOOP}
+          onSearchOpenChange={(_, open) => setSearchOpen(open)}
         />
       </div>
     </section>

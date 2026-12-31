@@ -16,8 +16,25 @@ export function clampSplitRatio(ratio: number): number {
 }
 
 export function collectPaneIds(node: SplitNode): string[] {
-  if (node.kind === "pane") return [node.paneId];
-  return [...collectPaneIds(node.first), ...collectPaneIds(node.second)];
+  const ids: string[] = [];
+  function visit(current: SplitNode) {
+    if (current.kind === "pane") ids.push(current.paneId);
+    else {
+      visit(current.first);
+      visit(current.second);
+    }
+  }
+  visit(node);
+  return ids;
+}
+
+/** Filter a tree in one pass. Keep unchanged branches and collapse unary splits. */
+export function excludePanes(node: SplitNode, moved: ReadonlySet<string>): SplitNode | null {
+  if (node.kind === "pane") return moved.has(node.paneId) ? null : node;
+  const first = excludePanes(node.first, moved);
+  const second = excludePanes(node.second, moved);
+  if (!first || !second) return first ?? second;
+  return first === node.first && second === node.second ? node : { ...node, first, second };
 }
 
 export function containsPane(node: SplitNode, paneId: string): boolean {
@@ -140,6 +157,18 @@ export interface SplitDividerRect {
   y: number;
   width: number;
   height: number;
+}
+
+// Roots are immutable. Focus, title and activity changes reuse geometry without
+// retaining closed tabs. Ratio or structure changes replace the root.
+const layouts = new WeakMap<SplitNode, ReturnType<typeof computeSplitLayout>>();
+
+export function getSplitLayout(root: SplitNode) {
+  const existing = layouts.get(root);
+  if (existing) return existing;
+  const layout = computeSplitLayout(root);
+  layouts.set(root, layout);
+  return layout;
 }
 
 export function computeSplitLayout(

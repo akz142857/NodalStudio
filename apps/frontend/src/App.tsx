@@ -8,7 +8,9 @@ import type { CodeViewAction } from "./platform/types";
 import { createCodeReviewStore, useCodeReviewLayout } from "./components/code-view/code-review-store";
 import { WORKSPACE_LEFT_WIDTH } from "./design-system/workspace-layout";
 import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
+import type { TerminalAgentHandoffPayload } from "./components/agents/agent-draft-attachments";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
+import { useTerminalSidebar } from "./components/terminal/terminal-sidebar";
 import { useTerminalFocusBridge } from "./components/terminal/terminal-focus-bridge";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
@@ -375,7 +377,7 @@ export function App() {
   const codeSidebarId = useId();
   const [codeOutlineExpanded, setCodeOutlineExpanded] = useState(false);
   const codeOutlineId = useId();
-  const [terminalSidebarExpanded, setTerminalSidebarExpanded] = useState(true);
+  const [terminalSidebarExpanded, setTerminalSidebarExpanded, changeTerminalSidebarMode] = useTerminalSidebar();
   const terminalSidebarId = useId();
   const [terminalDetailsExpanded, setTerminalDetailsExpanded] = useState(false);
   const terminalDetailsId = useId();
@@ -2217,6 +2219,16 @@ export function App() {
     setDocsReturnTask(originTask.repo === managedRepoKey ? originTask : undefined);
     requestExternalTaskModal("changes", task);
   }
+  function sendTerminalDraft(payload: TerminalAgentHandoffPayload) {
+    const { prompt, notice, switchToWorkspace, cwd, attachment, additionalAttachment } = payload;
+    const attachments = attachment ? [attachment] : [];
+    if (additionalAttachment) attachments.push(additionalAttachment);
+    return sendPromptToAgent({
+      source: "terminal-output", deliveryMode: "attach", prompt, notice, switchToWorkspace,
+      sourceCwd: cwd ?? null,
+      attachments: attachments.length ? attachments : undefined,
+    });
+  }
   function openTerminal() {
     if (!hasTerminalWorkspace) return;
     setToolsOpen(false);
@@ -2677,6 +2689,7 @@ export function App() {
   }, [translate]);
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
+  const revealTerminalCommand = useRef<((paneId: string, commandId: string) => boolean) | null>(null);
   const terminalTabSelector = useRef<((index: number, lastIfFewer: boolean) => void) | null>(null);
   const numberBadges = useNumberShortcuts({
     enabled: desktopShortcuts && !ddlPreviewOpen && !commandPaletteOpen,
@@ -3645,6 +3658,7 @@ export function App() {
             <Suspense fallback={terminalVisible ? <div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div> : null}>
               <TerminalWorkspace
                 tabSelectorRef={terminalTabSelector}
+                revealCommandRef={revealTerminalCommand}
                 showShortcutBadges={numberBadges === "terminal"}
                 api={platform.terminal}
                 opsApi={terminalOps}
@@ -3652,6 +3666,8 @@ export function App() {
                 sidebarId={terminalSidebarId}
                 sidebarOpen={terminalSidebarExpanded}
                 setSidebarOpen={setTerminalSidebarExpanded}
+                onSidebarModeChange={changeTerminalSidebarMode}
+                onOpenDetails={() => setTerminalDetailsExpanded(true)}
                 detailsId={terminalDetailsId}
                 detailsOpen={terminalDetailsExpanded}
                 onCloseDetails={() => setTerminalDetailsExpanded(false)}
@@ -3665,15 +3681,7 @@ export function App() {
                 codeReview={platform.codeReview}
                 codeNavigation={terminalCodeNavigation}
                 onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "terminal-output", prompt, notice }) : undefined}
-                onSendAttachmentToAgent={desktopShortcuts ? (payload) => sendPromptToAgent({
-                  source: "terminal-output",
-                  deliveryMode: "attach",
-                  prompt: payload.prompt,
-                  notice: payload.notice,
-                  switchToWorkspace: payload.switchToWorkspace,
-                  sourceCwd: payload.cwd ?? null,
-                  attachments: payload.attachment ? [payload.attachment] : undefined,
-                }) : undefined}
+                onSendAttachmentToAgent={desktopShortcuts ? sendTerminalDraft : undefined}
                 openRequest={terminalOpenRequest}
                 onConsumeOpenRequest={(id) =>
                   setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
@@ -3694,15 +3702,7 @@ export function App() {
                 } : undefined}
                 onSendAttachmentToAgent={desktopShortcuts ? (payload) => {
                   if (payload.switchToWorkspace !== false) setQuickTerminalDrawerOpen(false);
-                  return sendPromptToAgent({
-                    source: "terminal-output",
-                    deliveryMode: "attach",
-                    prompt: payload.prompt,
-                    notice: payload.notice,
-                    switchToWorkspace: payload.switchToWorkspace,
-                    sourceCwd: payload.cwd ?? null,
-                    attachments: payload.attachment ? [payload.attachment] : undefined,
-                  });
+                  return sendTerminalDraft(payload);
                 } : undefined}
                 visible={quickTerminalDrawerOpen && !terminalVisible}
                 onExpandToTerminalMode={() => {
@@ -3721,6 +3721,11 @@ export function App() {
                 nativeSessionsEnabled={runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore"}
                 codeReview={platform.codeReview}
                 terminal={hasTerminalWorkspace ? platform.terminal : undefined}
+                onRevealTerminalCommand={hasTerminalWorkspace ? (paneId, commandId) => {
+                  if (!revealTerminalCommand.current?.(paneId, commandId)) return false;
+                  openTerminal();
+                  return true;
+                } : undefined}
                 terminalSettings={settings.app.terminal}
                 browserBridgeSettings={settings.app.browserBridge}
                 codeNavigation={terminalCodeNavigation}

@@ -129,6 +129,7 @@ function emptyHost(sandboxed: boolean, defaultTagId?: string): SshHostProfile {
     pinned: false,
     autoConnectTunnels: false,
     autoReconnect: true,
+    autoReconnectShell: false,
     notifyOnStatusChange: false,
     remoteShellIntegration: "off",
     tunnels: [],
@@ -259,6 +260,7 @@ export function OpsHostEditorModal({
     && draft.proxyJumpHostId === initialHost.proxyJumpHostId
     && (useCustomProxy ? draft.proxyJumpRaw?.trim() : "") === (initialHost.proxyJumpRaw ?? "")
     && draft.autoReconnect === initialHost.autoReconnect
+    && draft.autoReconnectShell === initialHost.autoReconnectShell
     && draft.tunnels === initialHost.tunnels
     ? runtime?.revision : undefined;
 
@@ -1087,6 +1089,19 @@ export function OpsHostEditorModal({
                         className="ds-switch"
                         checked={draft.autoReconnect}
                         onChange={(event) => updateDraft({ autoReconnect: event.target.checked })}
+                      />
+                    </label>
+
+                    <label className="setting-row setting-toggle ops-setting-row">
+                      <span>
+                        <strong>{t("ops.editor.autoReconnectShell")}</strong>
+                        <small>{t("ops.editor.autoReconnectShellDesc")}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="ds-switch"
+                        checked={draft.autoReconnectShell === true}
+                        onChange={(event) => updateDraft({ autoReconnectShell: event.target.checked })}
                       />
                     </label>
 

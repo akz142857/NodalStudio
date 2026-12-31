@@ -11,6 +11,8 @@ export interface OpsActivityRailProps {
   filter: OpsFilter;
   sidebarOpen: boolean;
   onSelectFilter: (filter: OpsFilter) => void;
+  onCreateHost?: () => void;
+  onImport?: () => void;
   onCreateTag: () => void;
   onTagContextMenu: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, tag: OpsTag) => void;
 }
@@ -22,6 +24,8 @@ export function OpsActivityRail({
   filter,
   sidebarOpen,
   onSelectFilter,
+  onCreateHost,
+  onImport,
   onCreateTag,
   onTagContextMenu,
 }: OpsActivityRailProps) {
@@ -48,6 +52,10 @@ export function OpsActivityRail({
           onClick={() => onSelectFilter({ kind: "all" })}
         />
 
+        {!sidebarOpen && !hosts.length && onCreateHost && <IconButton
+          icon="add" className="ops-rail-button" label={t("ops.addHost")} onClick={onCreateHost} />}
+        {!sidebarOpen && !hosts.length && onImport && <IconButton
+          icon="import" className="ops-rail-button" label={t("ops.importSshConfig")} onClick={onImport} />}
         <IconButton
           icon="tunnel"
           iconFilled={isActiveSelected}
