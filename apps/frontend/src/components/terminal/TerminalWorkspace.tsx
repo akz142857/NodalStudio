@@ -73,6 +73,8 @@ import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import {
   clearSavedTerminalWorkspaceLayout,
   loadTerminalWorkspaceLayout,
+  MAX_PERSISTED_TABS,
+  MAX_PERSISTED_PANES,
   saveTerminalWorkspaceLayout,
 } from "./terminal-persistence";
 import { hasActiveTerminalComposition } from "./terminal-input";
@@ -125,6 +127,13 @@ const TERMINAL_DETAILS_WIDTH_KEY = "nodalstudio:terminal:details-width";
 const TERMINAL_DETAILS_DEFAULT_WIDTH = 280;
 const TERMINAL_DETAILS_MIN_WIDTH = 220;
 const TERMINAL_DETAILS_MAX_WIDTH = 480;
+
+// A live PTY may still be showing the SSH login prompt. Direct input is
+// necessary there, but the session must never join an input broadcast.
+function broadcastReady(pane?: TerminalPaneModel) {
+  return Boolean(pane?.sessionId && pane.status === "running"
+    && (!(pane.sshHostId || pane.sessionKind === "ssh") || pane.connectionState === "active"));
+}
 
 function remoteFileSession(pane?: TerminalPaneModel) {
   return pane?.sessionKind === "ssh" && pane.status === "running" && pane.sshChannelAvailable ? pane.sessionId : undefined;
@@ -196,10 +205,12 @@ export function TerminalWorkspace({
     return () => observer.disconnect();
   }, [visible]);
   const detailsPanel = useRef<HTMLElement>(null);
+  const controllersRef = useRef(new Map<string, TerminalPaneController>());
   const [preferredDetailsWidth, setPreferredDetailsWidth] = useState(() =>
     readPanelWidth(TERMINAL_DETAILS_WIDTH_KEY, TERMINAL_DETAILS_DEFAULT_WIDTH, TERMINAL_DETAILS_MIN_WIDTH, TERMINAL_DETAILS_MAX_WIDTH));
   const [store] = useState(createTerminalStore);
   const tabs = useTerminalStore(store, (state) => state.tabs);
+  const setSplitRatio = useTerminalStore(store, state => state.setSplitRatio);
   const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
   const panes = useTerminalStore(store, (state) => state.panes);
   const activeTab = tabs.find((tab) => tab.id === activeTabId);
@@ -261,7 +272,7 @@ export function TerminalWorkspace({
       for (const id of group.memberPaneIds) {
         const pane = next.panes[id];
         if (!pane) sync.removePane(id);
-        else if (pane.sessionId !== prev.panes[id]?.sessionId) sync.isolateOnReconnect(id);
+        else if (pane.sessionId !== prev.panes[id]?.sessionId || !broadcastReady(pane)) sync.isolateOnReconnect(id);
       }
     }
   }), [store, syncGroupsStore]);
@@ -287,22 +298,31 @@ export function TerminalWorkspace({
   const resolvedSetSidebarOpen = setSidebarOpen ?? ((open) =>
     setInternalSidebarOpen(typeof open === "function" ? open(resolvedSidebarOpen) : open));
   const mainAndDetails = available - (opsApi && resolvedSidebarOpen ? hostsWidth + 1 : 0);
-  const overlayDetails = detailsOpen && mainAndDetails < gridWidth + preferredDetailsWidth + 1;
+  const compactDetails = detailsOpen && mainAndDetails < gridWidth + preferredDetailsWidth + 1;
   const maxDetailsWidth = Math.max(TERMINAL_DETAILS_MIN_WIDTH, Math.min(TERMINAL_DETAILS_MAX_WIDTH, Math.floor(mainAndDetails / 2)));
-  const detailsWidth = Math.min(preferredDetailsWidth, maxDetailsWidth);
+  // Keep the details panel in normal flow at every width. Overlaying a grid
+  // can completely hide the focused xterm without taking away keyboard input.
+  const detailsWidth = compactDetails
+    ? Math.max(0, Math.min(preferredDetailsWidth, Math.floor(mainAndDetails / 2),
+      Math.max(TERMINAL_DETAILS_MIN_WIDTH, Math.floor(mainAndDetails / 4))))
+    : Math.min(preferredDetailsWidth, maxDetailsWidth);
+  const closeDetails = useCallback(() => {
+    onCloseDetails?.();
+    if (activePane && !searchPaneId) controllersRef.current.get(activePane.paneId)?.focus();
+  }, [activePane, onCloseDetails, searchPaneId]);
   useEffect(() => {
-    if (!visible || !overlayDetails || !onCloseDetails) return;
+    if (!visible || !compactDetails || !onCloseDetails) return;
     const close = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing
         || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
       if (!detailsPanel.current?.contains(document.activeElement)) return;
       event.preventDefault();
-      onCloseDetails();
+      closeDetails();
     };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [onCloseDetails, overlayDetails, visible]);
-  const mainWidth = mainAndDetails - (detailsOpen && !overlayDetails ? detailsWidth + 1 : 0);
+  }, [closeDetails, onCloseDetails, compactDetails, visible]);
+  const mainWidth = mainAndDetails - (detailsOpen ? detailsWidth + (compactDetails ? 0 : 1) : 0);
   const tags = useOpsStore(opsStore, (state) => state.tags);
   const portRuntime = useOpsStore(opsStore, (state) =>
     remotePortsOpen && activePane?.sshHostId ? state.runtimes[activePane.sshHostId] : undefined);
@@ -340,7 +360,6 @@ export function TerminalWorkspace({
 
   const initializedRef = useRef(false);
   const toastTimerRef = useRef<number | undefined>(undefined);
-  const controllersRef = useRef(new Map<string, TerminalPaneController>());
 
   useLayoutEffect(() => {
     if (!visible) return;
@@ -488,6 +507,8 @@ export function TerminalWorkspace({
   // External opens can be the first visit. Restore disconnected placeholders
   // before appending the requested tab, without creating an extra local shell.
   const restoreLayoutEnabled = settings.restoreWorkspaceLayout !== false;
+  const layoutLimited = restoreLayoutEnabled && (Object.keys(panes).length > MAX_PERSISTED_PANES
+    || (tabs.length > MAX_PERSISTED_TABS && tabs.filter(tab => tab.kind === "terminal").length > MAX_PERSISTED_TABS));
   const initializeLayout = useCallback(() => {
     if (initializedRef.current) return;
     initializedRef.current = true;
@@ -904,6 +925,16 @@ export function TerminalWorkspace({
     [store],
   );
 
+  // A missed character can turn the next mirrored Return into a different
+  // command. Stop the whole broadcast until the user checks the panes.
+  const stopUnsafeBroadcast = useCallback((paneId: string) => {
+    const sync = syncGroupsStore.getState();
+    const status = sync.getPaneStatus(paneId);
+    if (!status?.enabled || status.isolated) return;
+    sync.disbandGroup(status.groupId);
+    showToast(t("terminal.sync.inputIsolated"));
+  }, [showToast, syncGroupsStore, t]);
+
   // Capture membership before enqueueing. A delayed write must not reach a new
   // group, a reconnected shell or an isolated pane.
   const handleBroadcastInput = useCallback((sourcePaneId: string, data: string) => {
@@ -912,22 +943,32 @@ export function TerminalWorkspace({
     if (!ids.length) return;
     const group = sync.groups.find((item) => item.memberPaneIds.includes(sourcePaneId));
     const source = controllersRef.current.get(sourcePaneId);
+    if (!group || !source) return;
+    const sameGroup = () => source === controllersRef.current.get(sourcePaneId)
+      && syncGroupsStore.getState().groups.includes(group);
     const targets = ids.map((id) => ({ id, controller: controllersRef.current.get(id) }));
+    const bracketed = data.startsWith("\x1b[200~");
+    const canReceive = ({ id, controller }: typeof targets[number]) => {
+      if (!sameGroup()) return false;
+      if (!controller || controller !== controllersRef.current.get(id) || controller.isAtPrivilegePrompt?.()
+        || controller.isInputPaused?.() || (bracketed && !controller.isBracketedPasteEnabled?.())) {
+        stopUnsafeBroadcast(sourcePaneId);
+        return false;
+      }
+      return true;
+    };
     return () => {
-      if (!source || source !== controllersRef.current.get(sourcePaneId)
-        || !group || !syncGroupsStore.getState().groups.includes(group)) return;
-      for (const { id, controller } of targets) {
-        if (!controller || controller !== controllersRef.current.get(id)) continue;
-        if (controller.isAtPrivilegePrompt?.() || controller.isInputPaused?.()
-          || (data.startsWith("\x1b[200~") && !controller.isBracketedPasteEnabled?.())) {
-          syncGroupsStore.getState().setPaneIsolated(id, true);
-          showToast(t("terminal.sync.inputIsolated"));
-          continue;
+      // Preflight every recipient before the first mirror, then recheck at
+      // each queue's dispatch boundary in case a target was still busy.
+      if (!targets.every(canReceive)) return;
+      for (const target of targets) {
+        if (!target.controller?.writeRawInput?.(data, undefined, () => canReceive(target))) {
+          if (sameGroup()) stopUnsafeBroadcast(sourcePaneId);
+          return;
         }
-        controller.writeRawInput?.(data);
       }
     };
-  }, [showToast, syncGroupsStore, t]);
+  }, [stopUnsafeBroadcast, syncGroupsStore]);
 
   const handleToggleBroadcastForActiveTab = useCallback(() => {
     const state = store.getState();
@@ -941,7 +982,15 @@ export function TerminalWorkspace({
       showToast(t("terminal.sync.disbanded"));
       return;
     }
+    if (tab.zoomedPaneId) {
+      showToast(t("terminal.sync.zoomBlocked"));
+      return;
+    }
     const live = tabPaneIds.filter(id => state.panes[id]?.sessionId && state.panes[id]?.status === "running");
+    if (live.some(id => !broadcastReady(state.panes[id]))) {
+      showToast(t("terminal.sync.loginRequired"));
+      return;
+    }
     if (live.length < 2 || !live.includes(tab.activePaneId)) {
       showToast(t("terminal.sync.needMultiplePanes"));
       return;
@@ -1038,7 +1087,7 @@ export function TerminalWorkspace({
       showToast(t("terminal.tile.needMultiple"));
       return;
     }
-    const tiledId = store.getState().tileOpenTerminals(terminalTabs.map((tab) => tab.id));
+    const tiledId = store.getState().tileOpenTerminals(terminalTabs.map((tab) => tab.id), t("terminal.tile.title"));
     if (tiledId) {
       // A capped grid can split a group between visible and background tabs.
       // Require explicit opt-in for the new set of targets.
@@ -1235,7 +1284,9 @@ export function TerminalWorkspace({
       onCycleTab: cycleTab,
       onSelectTabByIndex: selectTabByIndex,
       onFocusAdjacent: (direction: FocusDirection) => {
-        const nextPaneId = store.getState().focusAdjacentPane(direction);
+        const canvas = workspace.current?.querySelector<HTMLElement>(".terminal-split-canvas");
+        const nextPaneId = store.getState().focusAdjacentPane(direction, canvas
+          ? { width: canvas.clientWidth, height: canvas.clientHeight } : undefined);
         if (nextPaneId) {
           requestAnimationFrame(() => controllersRef.current.get(nextPaneId)?.focus());
         }
@@ -1243,12 +1294,22 @@ export function TerminalWorkspace({
       onToggleZoom: (paneId) => {
         const state = store.getState();
         const tab = state.tabs.find((item) => item.kind === "terminal" && collectPaneIds(item.root).includes(paneId));
-        if (!tab) return;
-        store.getState().toggleZoomPane(tab.id, paneId);
+        if (tab?.kind !== "terminal") return;
+        if (!tab.zoomedPaneId) {
+          const sync = syncGroupsStore.getState();
+          const group = sync.groups.find(g => g.memberPaneIds.some(id => containsPane(tab.root, id)));
+          if (group) {
+            // Invalidate even pending writes and quick-command previews before
+            // hiding the other recipients. Unzoom never opts them back in.
+            sync.disbandGroup(group.id);
+            showToast(t("terminal.sync.zoomStopped"));
+          }
+        }
+        state.toggleZoomPane(tab.id, paneId);
       },
       onOpenCommandPalette: () => setPaletteOpen(true),
     }),
-    [cycleTab, handleCloseActive, handleSplitPane, selectTabByIndex, store],
+    [cycleTab, handleCloseActive, handleSplitPane, selectTabByIndex, showToast, store, syncGroupsStore, t],
   );
 
   const openTabMenu = useCallback(
@@ -1410,7 +1471,17 @@ export function TerminalWorkspace({
         } : undefined}
         remoteTransferInProgress={transferring}
         syncStatus={syncStatus(paneId)}
-        onToggleSyncIsolated={(id, isolated) => syncGroupsStore.getState().setPaneIsolated(id, isolated)}
+        onToggleSyncIsolated={(id, isolated, reason) => {
+          if (reason === "writeFailure") {
+            stopUnsafeBroadcast(id);
+            return;
+          }
+          if (!isolated && !broadcastReady(store.getState().panes[id])) {
+            showToast(t("terminal.sync.loginRequired"));
+            return;
+          }
+          syncGroupsStore.getState().setPaneIsolated(id, isolated);
+        }}
         onLeaveSyncGroup={(id) => syncGroupsStore.getState().removePane(id)}
         onBroadcastInput={handleBroadcastInput}
         onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tabId, id, exitCode, signal, livedMs)}
@@ -1426,7 +1497,7 @@ export function TerminalWorkspace({
     handlePaneExit, handleRestartPane, hostActions, hostById, inlineAiOffline, onOpenAiSettings,
     onOpenDetails, onSendAttachmentToAgent, onSendToAgent, opsApi, paneColorMode, privilegeStatusByScope,
     productionHostIds, registerController, remoteTransferStore, settings, showToast, store, syncGroupsStore,
-    syncStatus, t,
+    stopUnsafeBroadcast, syncStatus, t,
   ]);
 
   return (
@@ -1544,7 +1615,7 @@ export function TerminalWorkspace({
           context={quickCommandContext}
           tags={tags}
           prepare={(cmd) => prepareQuickCommand(cmd, activePane.paneId, store, syncGroupsStore,
-            controllersRef.current, commandContextFor, productionHostIds, api)}
+            controllersRef.current, commandContextFor, productionHostIds, api, stopUnsafeBroadcast)}
           onSaveCommands={(next) => {
             if (!saveQuickCommands(next)) return false;
             setQuickCommands(next);
@@ -1553,6 +1624,9 @@ export function TerminalWorkspace({
         />
       )}
 
+      {layoutLimited && <div className="terminal-restore-banner" role="status">
+        {t("terminal.restore.limit", { tabs: MAX_PERSISTED_TABS, panes: MAX_PERSISTED_PANES })}
+      </div>}
       <div className="terminal-stage" onInputCapture={(event) => {
         if (pendingCommand && event.target instanceof HTMLTextAreaElement && event.target.closest(".xterm")) {
           setPendingCommand(null);
@@ -1638,7 +1712,7 @@ export function TerminalWorkspace({
               <TerminalSplitTree
                 tabs={tabs}
                 activeTabId={activeTabId}
-                onRatioChange={(tabId, splitId, ratio) => store.getState().setSplitRatio(tabId, splitId, ratio)}
+                onRatioChange={setSplitRatio}
                 renderPane={(paneId, tab) => {
                   const pane = panes[paneId];
                   if (!pane) return null;
@@ -1902,7 +1976,7 @@ export function TerminalWorkspace({
       </div>
       </div>
 
-      {detailsOpen && !overlayDetails && <SidebarRail side="right" expanded controls={detailsId}
+      {detailsOpen && !compactDetails && <SidebarRail side="right" expanded controls={detailsId}
         label={t("navigation.resize", { value0: t("terminal.details") })}
         width={detailsWidth} minWidth={Math.min(TERMINAL_DETAILS_MIN_WIDTH, maxDetailsWidth)} maxWidth={maxDetailsWidth}
         onResize={(width) => {
@@ -1910,14 +1984,14 @@ export function TerminalWorkspace({
           setPreferredDetailsWidth(width);
         }}
         onToggle={onCloseDetails} />}
-      {detailsOpen && <aside id={detailsId} ref={detailsPanel} className="terminal-session-details" data-overlay={overlayDetails || undefined} aria-label={t("terminal.details")}
+      {detailsOpen && <aside id={detailsId} ref={detailsPanel} className="terminal-session-details" data-compact={compactDetails || undefined} aria-label={t("terminal.details")}
         style={{ width: detailsWidth }}>
         <header>
           <h2>{t("terminal.details")}</h2>
           {onOpenTerminalSettings && <IconButton icon="settings" className="terminal-header-tool"
             label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
           {onCloseDetails && <IconButton icon="close" className="terminal-header-tool"
-            label={t("terminal.hideDetails")} onClick={onCloseDetails} />}
+            label={t("terminal.hideDetails")} onClick={closeDetails} />}
         </header>
         {activePane && inspected && (
           <section className="terminal-failure" data-failed={inspectingFailure || undefined} aria-label={inspectionTitle}>
@@ -1929,7 +2003,7 @@ export function TerminalWorkspace({
                 onClick={() => {
                   const ctrl = controllersRef.current.get(activePane.paneId);
                   if (ctrl?.selectCommand?.(inspected.id)) {
-                    if (overlayDetails) onCloseDetails?.();
+                    if (compactDetails) onCloseDetails?.();
                     ctrl.focus();
                   }
                 }} />
@@ -2008,7 +2082,7 @@ export function TerminalWorkspace({
                           const ctrl = controllersRef.current.get(activePane.paneId);
                           if (ctrl?.selectCommand?.(cmd.id)) {
                             setInspectedCommand(cmd.id);
-                            if (overlayDetails) onCloseDetails?.();
+                            if (compactDetails) onCloseDetails?.();
                             ctrl.focus();
                           }
                         }}

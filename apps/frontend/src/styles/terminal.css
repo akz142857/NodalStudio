@@ -41,14 +41,9 @@
   overscroll-behavior: contain;
 }
 
-.terminal-session-details[data-overlay] {
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: 0;
-  z-index: 30;
-  max-width: 100%;
+.terminal-session-details[data-compact] {
+  box-sizing: border-box;
   border-inline-start: 1px solid var(--ds-separator);
-  box-shadow: var(--ds-shadow-floating);
 }
 
 .terminal-session-details > * {

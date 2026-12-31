@@ -19,7 +19,7 @@ type Filter = "all" | "high" | "pending" | "deferred";
 const risks = ["high", "medium", "low", "informational"] as const;
 
 function batchEligible(item: ChangeReviewItem) {
-  return item.kind === "structure" && item.status !== "resolved" && item.actions.includes("seen")
+  return item.kind === "structure" && item.status === "open" && item.actions.includes("seen")
     && (item.risk === "medium" || item.risk === "low" || item.risk === "informational");
 }
 
@@ -198,14 +198,23 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
   const key = draftKey(data, item);
   const draft = drafts[key] ?? oldText;
   const reason = notes[key] ?? "";
-  const setReason = (value: string) => setNotes(previous => ({ ...previous, [key]: value }));
+  const setReason = (value: string) => {
+    setNotes(previous => ({ ...previous, [key]: value }));
+    if (value && item && checked.includes(item.key)) setChecked(keys => keys.filter(k => k !== item.key));
+  };
+  // A decision carries one text field. Never discard an edit to submit the other field.
+  const annotation = item?.kind === "annotation";
+  const revised = annotation && draft !== oldText;
+  const confirmationBlocked = annotation && item.actions.includes("confirm") && Boolean(reason);
   const restartKey = JSON.stringify([sourceId, data?.roundId, data?.target, data?.identityChanged]);
   const restartReason = restart.key === restartKey ? restart.value : "";
   const setRestartReason = (value: string) => setRestart({ key: restartKey, value });
-  const selectedItems = visible.filter(i => batchEligible(i) && checked.includes(i.key));
+  const eligible = visible.filter(i => batchEligible(i) && !notes[draftKey(data, i)]);
+  const selectedItems = eligible.filter(i => checked.includes(i.key));
   const total = (data?.structureCount ?? 0) + (data?.impactCount ?? 0);
   const handled = Math.max(0, total - pending);
   const pair = data?.completed ? data.completedComparison : undefined;
+  const reviewedChanges = pair?.structureRiskSummary && risks.reduce((sum, risk) => sum + pair.structureRiskSummary[risk], 0);
   const beforeId = pair?.beforeSnapshotId ?? data?.baseline;
   const afterId = pair?.afterSnapshotId ?? data?.target;
   const idLength = beforeId?.slice(0, 8) === afterId?.slice(0, 8) ? undefined : 8;
@@ -344,11 +353,11 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
       </div>
       {data?.initialized && !data.identityChanged && <div className="review-progress" role="status">
         <div><b>{data.completed ? tr("This round is complete", "本轮已完成") : tr("Reviewed ", "已核对 ") + handled + " / " + total}</b>
-          {!data.completed && <span>{pending} {tr("remaining", "项待处理")}</span>}</div>
+          <span>{pending} {tr("remaining", "项待处理")}</span></div>
         <progress aria-label={tr("Review progress", "复核进度")} value={data.completed ? 1 : handled} max={data.completed ? 1 : total || 1} />
       </div>}
       <div className="review-actions">
-        {!example && <ReviewMigrationEvidence platform={platform} sourceId={sourceId} snapshot={snapshot} data={data} disabled={disabled || Boolean(preview)} />}
+        {!example && <ReviewMigrationEvidence platform={platform} sourceId={sourceId} snapshot={snapshot} data={data} disabled={disabled || Boolean(preview)} onReloadReview={() => void reload()} />}
         {data?.initialized && !data.identityChanged && <Button size="small" variant="primary"
           disabled={disabled || pending > 0 || data.completed || data.blockedCoverage || !captureValid}
           onClick={() => prepare("complete")}>{labels.complete}</Button>}
@@ -375,9 +384,10 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
           <nav className="review-tabs" aria-label={tr("Review views", "复核视图")}>
             {[["structure", tr("All structure changes", "结构变化")], ["impact", tr("Business impact", "业务影响")], ["events", tr("Decision history", "处理记录")]].map(([id, label]) =>
               <button type="button" key={id} aria-pressed={tab === id} disabled={busy} onClick={() => changeTab(id)}>{label}
-                {id !== "events" ? " (" + (id === "structure" ? data.structureCount : data.impactCount) + ")" : ""}</button>)}
+                {!data.completed && id !== "events" ? " (" + (id === "structure" ? data.structureCount : data.impactCount) + ")" : ""}</button>)}
           </nav>
           {summary && <div className="review-counts" aria-label={tr("Structure risk", "结构风险")}>
+            {reviewedChanges != null && <small>{tr("Changes reviewed this round", "本轮已核对结构变化")} ({reviewedChanges})</small>}
             {risks.map(risk => summary[risk] > 0 ? <span key={risk} className="review-risk" data-risk={risk}>{summary[risk]} {labels[risk]}</span> : null)}
           </div>}
           {beforeId && afterId && beforeId !== afterId ? <div className="review-pair">
@@ -414,18 +424,18 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
                   <span>{riskBadge(i)}<b>{operation(i)}</b><small>{labels[i.status] ?? i.status}</small></span>
                   <code title={i.title}>{i.title}</code>
                 </button>
-                {tab === "structure" && batchEligible(i) && <input type="checkbox" aria-label={tr("Select ", "选择 ") + i.title}
+                {tab === "structure" && eligible.includes(i) && <input type="checkbox" aria-label={tr("Select ", "选择 ") + i.title}
                   checked={checked.includes(i.key)} disabled={disabled}
                   onChange={e => setChecked(keys => e.target.checked ? [...keys, i.key] : keys.filter(k => k !== i.key))} />}
               </div>)}
             </div>
-            {tab === "structure" && visible.some(batchEligible) && <div className="review-batch">
+            {tab === "structure" && eligible.length > 0 && <div className="review-batch">
               {selectedItems.length ? <>
                 <Button size="small" variant="ghost" disabled={busy} onClick={() => setChecked([])}>{tr("Clear selection", "清空选择")}</Button>
                 <Button size="small" disabled={disabled} onClick={() => prepare("seenBatch")}>{labels.seenBatch} ({selectedItems.length})</Button>
               </> : <>
-                <Button size="small" disabled={disabled} onClick={() => setChecked(visible.filter(batchEligible).map(i => i.key))}>{tr("Select this page", "选择本页")}</Button>
-                <small>{tr("Review high risk individually", "高风险逐项复核")}</small>
+                <Button size="small" disabled={disabled} onClick={() => setChecked(eligible.map(i => i.key))}>{tr("Select this page", "选择本页")}</Button>
+                <small>{tr("Review high-risk, deferred or noted changes individually", "高风险、已暂缓或有记录的事项请逐项核对")}</small>
               </>}
             </div>}
             {pagination}
@@ -458,6 +468,7 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
             </> : <p className="review-reason">{reasons[item.reason] ?? tr("Review the recorded evidence.", "请核对记录依据。")}</p>}
               {item.kind === "annotation" ? <><h4>{tr("Original understanding", "原有理解")}</h4><p>{oldText}</p>{item.actions.includes("confirm") ? <label>{tr("Description to confirm (keep or revise)", "待确认说明（可保留或修订）")}<textarea rows={5} maxLength={2000} value={draft} onChange={e => setDrafts(d => ({ ...d, [key]: e.target.value }))} /></label> : null}</> : null}
               {item.kind === "ontology" ? <OntologyReviewPanel key={item.key} item={item} snapshot={snapshot} busy={disabled}
+                closeBlockedReason={reason ? tr("Move or clear the deferral reason before closing this item.", "关闭事项前请移走或清空暂缓理由。") : undefined}
                 onVerify={(definition, basis) => void verifyOntology(item, definition, basis)}
                 onClose={(proofId) => prepare("confirmOntology", item, proofId)} onOpenDefinition={onOpenOntology} />
                 : item.kind !== "structure" && <div className="review-evidence"><div><h4>{tr("Before / recorded evidence", "之前／记录依据")}</h4><Evidence value={item.before} /></div><div><h4>{tr("Current evidence", "当前依据")}</h4><Evidence value={item.after} /></div></div>}
@@ -478,20 +489,27 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
                 <label>{t("ontology.deferReason")}<textarea rows={2} maxLength={2000} disabled={busy} value={reason} onChange={e => setReason(e.target.value)} /></label>
                 <div className="ontology-actions"><Button disabled={disabled || !reason.trim()} onClick={() => prepare("defer", item)}>{labels.defer}</Button></div>
               </details> : null : item.status !== "resolved" && item.actions.length > 0 ? <div className="review-decision">
-                <label>{tr("Review note", "复核记录")}
+                <label>{annotation ? tr("Reason for deferral or archival", "暂缓或归档理由") : tr("Review note", "复核记录")}
                   <textarea ref={noteInput} rows={2} maxLength={2000} disabled={busy} value={reason} onChange={e => setReason(e.target.value)}
-                    aria-label={tr("Reason for deferral, archival or accepted limitation", "暂缓、归档或保留限制的理由")}
-                    placeholder={tr("Only for this item. A reason is required to defer.", "仅保留在当前事项，暂缓时需填写理由")} />
+                    aria-label={annotation ? undefined : tr("Reason for deferral, archival or accepted limitation", "暂缓、归档或保留限制的理由")}
+                    placeholder={annotation ? tr("Confirmation saves only the description.", "确认说明时只保存说明正文。")
+                      : tr("Only for this item. A reason is required to defer.", "仅保留在当前事项，暂缓时需填写理由")} />
                 </label>
+                {confirmationBlocked && <p className="review-note" role="status">
+                  {tr("To confirm, move or clear the reason.", "确认说明前请移走或清空理由。")}
+                  {revised && tr(" To archive, restore the original description.", "归档前请恢复原文。")}
+                </p>}
+                {reason && batchEligible(item) && <p className="review-note" role="status">{tr("Review this item individually to save your note.", "此项已排除在批量操作外，请单独核对以保存记录。")}</p>}
                 <div className="review-actions">
                   <small>{example ? tr("Example only", "仅本次体验") : tr("Local decision only · No SQL runs", "仅记录复核决定，不执行 SQL")}</small>
                   <Button size="small" variant="ghost" disabled={busy} className="review-focus-note"
                     onClick={() => { noteInput.current?.focus(); noteInput.current?.scrollIntoView?.({ block: "center" }); }}>
-                    {reason ? tr("Edit note", "编辑记录") : tr("Add note", "填写记录")}
+                    {annotation ? reason ? tr("Edit reason", "编辑理由") : tr("Add reason", "填写理由")
+                      : reason ? tr("Edit note", "编辑记录") : tr("Add note", "填写记录")}
                   </Button>
                   {item.actions.slice().sort((a,b) => Number(["confirm","seen"].includes(a)) - Number(["confirm","seen"].includes(b))).map(action =>
                     <Button key={action} variant={["confirm","seen"].includes(action) ? "primary" : "secondary"}
-                      disabled={disabled || (action === "confirm" && !draft.trim()) || (reasonRequired(action) && !reason.trim())}
+                      disabled={disabled || (action === "confirm" && (!draft.trim() || confirmationBlocked)) || (action === "archive" && revised) || (reasonRequired(action) && !reason.trim())}
                       onClick={() => prepare(action, item)}>{action === "seen" && pending > 1 ? tr("Mark reviewed", "已核对，下一项") : labels[action] ?? action}</Button>)}
                 </div>
               </div> : null}

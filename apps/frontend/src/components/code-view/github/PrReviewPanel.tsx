@@ -1,18 +1,20 @@
-import { createContext, useContext, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
-import { parseGitHubError, type GitHubTaskItem } from "../../../platform/github";
+import { checkTone } from "../../../lib/github-sync/checks";
+import { parseGitHubError, type GitHubCheckItem, type GitHubTaskItem } from "../../../platform/github";
 import { useCodeExitGuard } from "../use-code-exit-guard";
 import type { PrFeedback } from "./pr-feedback";
 import {
-  originalUrl, readReview, requiredChecks, sendReview, threadFeedback,
+  originalUrl, readReview, requiredChecks, reviewCheckPassed, sendReview, threadFeedback,
   type ReviewAction, type ReviewSnapshot, type ReviewThread,
 } from "./pr-review";
 import "./pr-review.css";
 
 interface Props {
   item: GitHubTaskItem;
+  checks: readonly GitHubCheckItem[];
   accountId: string | null;
   offline: boolean;
   matched: boolean;
@@ -58,10 +60,19 @@ interface Preview {
   requestId: number;
 }
 
-function MergeConditions({ pull }: { pull: ReviewSnapshot["pull"] }) {
+function MergeConditions({ pull, checks, stale, onOpenPull }: {
+  pull: ReviewSnapshot["pull"]; checks: Props["checks"]; stale: boolean; onOpenPull: () => void;
+}) {
   const { t } = useI18n();
   const rule = pull.baseRef?.branchProtectionRule;
   const { incomplete, required, passed, missing } = requiredChecks(pull);
+  // GitHub's review rollup can lag behind the checks endpoint even on a fresh read.
+  // The rollup has no app/suite IDs. A namesake failure may belong to an optional job.
+  const successes = new Set(required.filter(reviewCheckPassed).map(check => check.name));
+  const conflicts = new Set(checks.filter(check => successes.has(check.name) && checkTone(check) !== "success").map(check => check.name));
+  const ambiguous = [...conflicts].some(name => checks.filter(check => check.name === name).length > 1
+    || (pull.statusCheckRollup?.contexts.nodes.filter(check => check.name === name).length ?? 0) > 1);
+  const hideChecks = stale || conflicts.size > 0;
   const approval = pull.reviewDecision === "APPROVED" ? t("prReview.approved")
     : pull.reviewDecision === "CHANGES_REQUESTED" ? t("prReview.changes")
     : pull.reviewDecision === "REVIEW_REQUIRED" ? t("prReview.needed") : t("prReview.unspecified");
@@ -74,15 +85,21 @@ function MergeConditions({ pull }: { pull: ReviewSnapshot["pull"] }) {
         {rule?.requiresApprovingReviews && rule.requiredApprovingReviewCount != null && " · " + t("prReview.minimum", { count: rule.requiredApprovingReviewCount })}</dd></div>
       <div><dt>{t("prReview.conflict")}</dt><dd>{pull.mergeable === "CONFLICTING" ? t("prReview.conflicts")
         : pull.mergeable === "MERGEABLE" ? t("prReview.clear") : t("prReview.unspecified")}</dd></div>
-      <div><dt>{t("prReview.rule")}</dt><dd>{rule ? t("prReview.protected") : t("prReview.unspecified")} · {pull.mergeStateStatus}</dd></div>
-      <div><dt>{t("prReview.required")}</dt><dd>
+      <div><dt>{t(hideChecks ? "prReview.protection" : "prReview.rule")}</dt><dd>
+        {rule ? t("prReview.protected") : t("prReview.unspecified")}{!hideChecks && " · " + pull.mergeStateStatus}
+      </dd></div>
+      {!hideChecks && <div><dt>{t("prReview.required")}</dt><dd>
         {required.length ? t("prReview.checkCount", { passed, total: required.length }) : t("prReview.unspecified")}
         {incomplete && " · " + t("prReview.incomplete")}
-      </dd></div>
+      </dd></div>}
       <div><dt>{t("prReview.unresolved")}</dt><dd>{unresolved}
         {pull.reviewThreads.totalCount !== pull.reviewThreads.nodes.length && " · " + t("prReview.incomplete")}</dd></div>
     </dl>
-    {required.length + missing.length > 0 && <details>
+    {hideChecks && <p role="status" className="code-task-detail-section-hint">
+      {t(ambiguous ? "prReview.checksAmbiguous" : "prReview.checksChanged")}
+      {ambiguous && <Button size="small" variant="ghost" onClick={onOpenPull}>{t("codeReview.tasks.openOnGitHub")}</Button>}
+    </p>}
+    {!hideChecks && required.length + missing.length > 0 && <details>
       <summary>{t("prReview.showChecks")}</summary>
       {required.map((check, i) => <div key={i}>{check.name} · {check.state ?? check.conclusion ?? check.status ?? t("prReview.unspecified")}</div>)}
       {missing.map(name => <div key={name}>{name} · {t("prReview.unspecified")}</div>)}
@@ -185,9 +202,17 @@ function Composer({ session, stale, onCancel, onSent, openExternal }: {
   </ModalSurface>;
 }
 
-export function PrReviewPanel({ item, accountId, matched, offline, onChanged, openExternal, onRequestFix }: Props) {
+export function PrReviewPanel({ item, checks, accountId, matched, offline, onChanged, openExternal, onRequestFix }: Props) {
   const { t } = useI18n();
-  const [snapshot, setSnapshot] = useState<ReviewSnapshot>();
+  // Bind the rollup to the checks visible when the read started. CI can rerun on
+  // the same commit without changing the thread or the identity of a draft.
+  const checksKey = useMemo(() => {
+    const jobs = checks.map(({ name, runId, statusId, status, conclusion }) =>
+      JSON.stringify([name, runId, statusId, status, conclusion]));
+    return JSON.stringify([item.checkState, jobs.sort()]);
+  }, [item.checkState, checks]);
+  const [review, setReview] = useState<{ snapshot: ReviewSnapshot; checksKey: string }>();
+  const snapshot = review?.snapshot;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<"changed" | "unavailable">();
   const [session, setSession] = useState<Preview>();
@@ -201,7 +226,7 @@ export function PrReviewPanel({ item, accountId, matched, offline, onChanged, op
   if (scope !== previousScope) {
     setPreviousScope(scope);
     setSelected([]);
-    setSnapshot(undefined);
+    setReview(undefined);
     setLoading(false);
     setError(undefined);
   }
@@ -214,10 +239,10 @@ export function PrReviewPanel({ item, accountId, matched, offline, onChanged, op
     setLoading(true);
     setError(undefined);
     setSelected([]);
-    setSnapshot(undefined);
+    setReview(undefined);
     try {
       const next = await readReview(item, accountId);
-      if (id === request.current) setSnapshot(next);
+      if (id === request.current) setReview({ snapshot: next, checksKey });
     } catch (cause) {
       if (id === request.current) setError(parseGitHubError(cause).code === "validation" ? "changed" : "unavailable");
     } finally {
@@ -241,7 +266,7 @@ export function PrReviewPanel({ item, accountId, matched, offline, onChanged, op
       <Button size="small" onClick={() => openExternal(item.url)}>{t("codeReview.tasks.openOnGitHub")}</Button>
     </div>}
     {snapshot && pull && <>
-      <MergeConditions pull={pull} />
+      <MergeConditions pull={pull} checks={checks} stale={review.checksKey !== checksKey} onOpenPull={() => openExternal(item.url)} />
       {threads.length < pull.reviewThreads.totalCount && <p role="status">{t("prReview.more", { shown: threads.length, total: pull.reviewThreads.totalCount })}
         <Button size="small" variant="ghost" onClick={() => openExternal(item.url)}>{t("codeReview.tasks.openOnGitHub")}</Button></p>}
       <div className="pr-review-bar">

@@ -7,6 +7,7 @@ import {
   containsPane,
   excludePanes,
   findAdjacentPane,
+  type SplitViewport,
   removePaneFromTree,
   splitPaneInTree,
   updateSplitRatioInTree,
@@ -66,7 +67,7 @@ export interface TerminalWorkspaceState {
   setTabCustomTitle: (tabId: string, title: string) => void;
   reorderTab: (draggedTabId: string, targetTabId: string, position: "before" | "after") => void;
   setActivePane: (tabId: string, paneId: string) => void;
-  focusAdjacentPane: (direction: FocusDirection) => string | undefined;
+  focusAdjacentPane: (direction: FocusDirection, viewport?: SplitViewport) => string | undefined;
   toggleZoomPane: (tabId: string, paneId: string) => void;
   setSplitRatio: (tabId: string, splitId: string, ratio: number) => void;
   updatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
@@ -423,11 +424,11 @@ export function createTerminalStore() {
       set({ tabs: tabs.map(item => item === tab ? { ...tab, activePaneId: paneId, zoomedPaneId: undefined } : item) });
     },
 
-    focusAdjacentPane(direction) {
+    focusAdjacentPane(direction, viewport) {
       const state = get();
       const tab = state.tabs.find((item) => item.id === state.activeTabId);
       if (tab?.kind !== "terminal" || tab.zoomedPaneId) return undefined;
-      const nextPaneId = findAdjacentPane(tab.root, tab.activePaneId, direction);
+      const nextPaneId = findAdjacentPane(tab.root, tab.activePaneId, direction, viewport);
       if (!nextPaneId) return undefined;
       set({
         tabs: state.tabs.map((item) =>
@@ -460,7 +461,11 @@ export function createTerminalStore() {
         const existing = state.panes[paneId];
         if (!existing) return state;
         const changed = (Object.keys(patch) as (keyof TerminalPaneModel)[]).some(
-          (key) => !Object.is(existing[key], patch[key]),
+          // OSC 9 creates a fresh object even for a repeated progress frame.
+          // Compare its two observable fields to avoid rerendering every tab.
+          (key) => key === "progress"
+            ? existing.progress?.state !== patch.progress?.state || existing.progress?.value !== patch.progress?.value
+            : !Object.is(existing[key], patch[key]),
         );
         if (!changed) return state;
         return {

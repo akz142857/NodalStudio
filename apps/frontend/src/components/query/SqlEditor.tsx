@@ -29,7 +29,7 @@ interface SqlEditorProps {
   snapshot?: DatabaseSnapshot;
   onChange: (value: string) => void;
   onSelectionChange?: (selection: { document: string; sql: string } | undefined) => void;
-  onRun: (sqlText: string) => void;
+  onRun: (sqlText: string, scope: "selection" | "statement") => void;
   executing: boolean;
   disabled: boolean;
   placeholderText?: string;
@@ -329,8 +329,8 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     {editMessage ? <p className="query-editor-action-message" role="alert">{editMessage}</p> : null}
     <div className="query-sql-editor ds-editor-frame" ref={hostRef} aria-label={bt("business.sQLEditor")} />
     {menu && menu.document === value && menu.snapshotId === snapshot?.id ? <SchemaObjectMenu x={menu.x} y={menu.y} name={bt("business.sQLEditor")} onClose={restoreFocus => { setMenu(undefined); if (restoreFocus) viewRef.current?.focus(); }} actions={[
-      { label: tr("Run selected SQL", "执行选中 SQL"), disabled: disabled || executing || !menu.selection.trim(), run: () => onRun(menu.selection) },
-      { label: tr("Run current statement", "执行当前语句"), disabled: disabled || executing || !menu.statement.trim(), run: () => onRun(menu.statement) },
+      { label: tr("Run selected SQL", "执行选中 SQL"), disabled: disabled || executing || !menu.selection.trim(), run: () => onRun(menu.selection, "selection") },
+      { label: tr("Run current statement", "执行当前语句"), disabled: disabled || executing || !menu.statement.trim(), run: () => onRun(menu.statement, "statement") },
       ...(executing ? [{ label: tr("Stop query", "停止查询"), separatorBefore: true, run: onStop }] : []),
       { label: tr("Copy", "复制"), separatorBefore: true, disabled: editing || !menu.selection, run: () => void edit("copy") },
       { label: tr("Cut", "剪切"), disabled: editing || !menu.selection, run: () => void edit("cut") },

@@ -761,6 +761,7 @@ export function CodeTaskDetail({
                 <PrReviewPanel
                   key={detailIdentityKey}
                   item={currentDetail.item}
+                  checks={currentDetail.checks}
                   accountId={accountId}
                   offline={offline}
                   matched={isRepoMatched}

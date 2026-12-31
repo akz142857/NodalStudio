@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { createTerminalStore } from "./terminal-store";
-import { collectPaneIds } from "./terminal-tree";
+import { collectPaneIds, getSplitLayout } from "./terminal-tree";
 import { hydrateTerminalWorkspaceLayout, serializeTerminalWorkspaceLayout } from "./terminal-persistence";
 
 it("ignores a stale close and stale focus after only part of a tab moved to a grid", () => {
@@ -17,6 +17,29 @@ it("ignores a stale close and stale focus after only part of a tab moved to a gr
   actions.toggleZoomPane(tabId, moved);
   expect(store.getState()).toBe(before);
   expect(store.getState().panes[moved]?.sessionId).toBe("live");
+});
+
+it("notifies once per OSC progress transition, including state-only, clear and mixed patches", () => {
+  const store = createTerminalStore();
+  const { createTab, updatePane } = store.getState();
+  const { paneId } = createTab();
+  const notify = vi.fn();
+  store.subscribe(notify);
+  const states = [undefined, { state: "normal", value: 0 }, { state: "normal", value: 1 },
+    { state: "error", value: 1 }, { state: "warning", value: 1 }, { state: "indeterminate" }] as const;
+  for (const from of states) {
+    for (const to of states) {
+      updatePane(paneId, { progress: from });
+      notify.mockClear();
+      updatePane(paneId, { progress: to && { ...to } });
+      expect(notify).toHaveBeenCalledTimes(from === to ? 0 : 1);
+      expect(store.getState().panes[paneId].progress).toEqual(to);
+    }
+  }
+  notify.mockClear();
+  updatePane(paneId, { progress: { state: "indeterminate" }, cwd: "/next" });
+  expect(notify).toHaveBeenCalledOnce();
+  expect(store.getState().panes[paneId].cwd).toBe("/next");
 });
 
 it("does not notify subscribers when the current pane receives focus again", () => {
@@ -38,6 +61,36 @@ it("keeps a pinned shell protected after tiling with an unpinned shell", () => {
   const id = actions.tileOpenTerminals()!;
   actions.closeTab(id);
   expect(store.getState().tabs[0]).toMatchObject({ id, pinned: true });
+});
+
+it("reserves the focused terminal in deep splits while preserving area, identities and preferred ratios", () => {
+  for (const side of ["right", "down", "mixed"] as const) {
+    const store = createTerminalStore();
+    const actions = store.getState();
+    const { tabId, paneId } = actions.createTab();
+    let target = paneId;
+    for (let depth = 1; depth <= 24; ++depth) {
+      target = actions.splitPane(tabId, target, side === "mixed" ? depth % 2 ? "right" : "down" : side)!;
+      const tab = store.getState().tabs[0];
+      if (tab.kind !== "terminal") throw Error("Missing terminal");
+      const original = getSplitLayout(tab.root);
+      const before = JSON.stringify(tab.root);
+      for (const active of [paneId, target]) {
+        const { panes, dividers } = getSplitLayout(tab.root, { width: 640, height: 604 }, active);
+        expect(panes.map(p => p.paneId)).toEqual(collectPaneIds(tab.root));
+        expect(dividers).toHaveLength(depth);
+        expect(panes.reduce((area, p) => area + p.width * p.height, 0)).toBeCloseTo(1, 10);
+        const focused = panes.find(p => p.paneId === active)!;
+        expect(focused.width * 640).toBeGreaterThanOrEqual(127.99);
+        expect(focused.height * 604).toBeGreaterThanOrEqual(95.99);
+        expect(panes.every((a, i) => a.width > 0 && a.height > 0 && panes.slice(i + 1).every(b =>
+          a.x + a.width <= b.x + 1e-9 || b.x + b.width <= a.x + 1e-9 ||
+          a.y + a.height <= b.y + 1e-9 || b.y + b.height <= a.y + 1e-9))).toBe(true);
+      }
+      expect(JSON.stringify(tab.root)).toBe(before);
+      expect(getSplitLayout(tab.root)).toBe(original);
+    }
+  }
 });
 
 it("restores every leaf in a legal deep split and keeps the keyboard target visible", () => {

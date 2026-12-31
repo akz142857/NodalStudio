@@ -119,7 +119,7 @@ export interface TerminalPaneProps {
   onDropUploadToCwd?: (token: string | null) => void;
   remoteTransferInProgress?: boolean;
   syncStatus?: PaneSyncStatus;
-  onToggleSyncIsolated?: (paneId: string, isolated: boolean) => void;
+  onToggleSyncIsolated?: (paneId: string, isolated: boolean, reason?: "writeFailure") => void;
   onLeaveSyncGroup?: (paneId: string) => void;
   onBroadcastInput?: (paneId: string, data: string) => (() => void) | undefined;
   onPaneExit: (paneId: string, exitCode: number | null, signal: string | undefined, livedMs: number) => void;
@@ -1106,7 +1106,7 @@ export function TerminalPane({
       if (!sessionId) return Promise.resolve();
       return inputPerf.measureWrite(() => api.write(sessionId, bytes));
     }, (reason) => {
-      isolateRef.current?.(paneIdRef.current, true);
+      isolateRef.current?.(paneIdRef.current, true, "writeFailure");
       linePasteCancelRef.current?.(true);
       setInputPaused(reason);
       setImageNotice(undefined);
@@ -1379,10 +1379,10 @@ export function TerminalPane({
       pasteText: (text: string) => {
         if (!inputWriter.paused) { markEdit(); term.paste(text); }
       },
-      writeRawInput: (data, onWritten) => {
+      writeRawInput: (data, onWritten, canStart) => {
         if (inputWriter.paused || !sessionIdRef.current) return false;
         markEdit();
-        return inputWriter.write(data, onWritten);
+        return inputWriter.write(data, onWritten, canStart);
       },
       canSendQuickCommand: (execute) => Boolean(sessionIdRef.current && inputWriter.idle
         && !pasteQueue.current.pending && !linePasteCancelRef.current && !currentPrivilegePrompt(term)

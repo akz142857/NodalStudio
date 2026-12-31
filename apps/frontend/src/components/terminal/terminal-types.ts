@@ -125,7 +125,8 @@ export interface TerminalPaneController {
   copySelection(): boolean;
   getSelection?(): string;
   pasteText(text: string): void;
-  writeRawInput?(data: string, onWritten?: () => void): boolean;
+  /** Mirrored input can be revoked until its first byte is sent to the PTY. */
+  writeRawInput?(data: string, onWritten?: () => void, canStart?: () => boolean): boolean;
   canSendQuickCommand?(execute: boolean): boolean;
   isInputPaused?(): boolean;
   pasteCommand?(command: string): boolean;

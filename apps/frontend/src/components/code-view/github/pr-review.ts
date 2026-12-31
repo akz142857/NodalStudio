@@ -79,13 +79,16 @@ export function sendReview(item: GitHubTaskItem, snapshot: ReviewSnapshot, actio
   });
 }
 
+export function reviewCheckPassed(check: ReviewCheck) {
+  return check.state === "SUCCESS" || (check.status === "COMPLETED" && check.conclusion === "SUCCESS");
+}
+
 export function requiredChecks(pull: ReviewSnapshot["pull"]) {
   const rule = pull.baseRef?.branchProtectionRule;
   const contexts = pull.statusCheckRollup?.contexts;
   const required = contexts?.nodes.filter(check => check.isRequired) ?? [];
   const missing = rule?.requiredStatusCheckContexts?.filter(name => !required.some(check => check.name === name)) ?? [];
-  const passed = required.filter(check => check.state === "SUCCESS"
-    || (check.status === "COMPLETED" && check.conclusion === "SUCCESS")).length;
+  const passed = required.filter(reviewCheckPassed).length;
   const incomplete = !contexts || contexts.totalCount !== contexts.nodes.length
     || Boolean(rule?.requiresStatusChecks && !rule.requiredStatusCheckContexts?.length) || missing.length > 0;
   return { required, missing, passed, incomplete };

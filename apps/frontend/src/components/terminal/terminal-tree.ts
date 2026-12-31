@@ -163,87 +163,104 @@ export interface SplitDividerRect {
 // retaining closed tabs. Ratio or structure changes replace the root.
 const layouts = new WeakMap<SplitNode, ReturnType<typeof computeSplitLayout>>();
 
-export function getSplitLayout(root: SplitNode) {
-  const existing = layouts.get(root);
-  if (existing) return existing;
-  const layout = computeSplitLayout(root);
-  layouts.set(root, layout);
-  return layout;
+export interface SplitViewport {
+  width: number;
+  height: number;
 }
 
-export function computeSplitLayout(
-  node: SplitNode,
-  x = 0,
-  y = 0,
-  width = 1,
-  height = 1,
-): { panes: PaneRect[]; dividers: SplitDividerRect[] } {
-  if (node.kind === "pane") {
-    return {
-      panes: [{ paneId: node.paneId, x, y, width, height }],
-      dividers: [],
-    };
+// Budget a header and several terminal cells. These are display constraints;
+// never overwrite a user's saved ratio just because the window got smaller.
+const MIN_PANE_WIDTH = 128;
+const MIN_PANE_HEIGHT = 96;
+
+export function getSplitLayout(root: SplitNode, viewport?: SplitViewport, activePaneId?: string) {
+  let layout = layouts.get(root);
+  if (!layout) {
+    layout = computeSplitLayout(root);
+    layouts.set(root, layout);
   }
-  if (node.direction === "horizontal") {
-    const firstW = width * node.ratio;
-    const left = computeSplitLayout(node.first, x, y, firstW, height);
-    const right = computeSplitLayout(node.second, x + firstW, y, width - firstW, height);
-    return {
-      panes: [...left.panes, ...right.panes],
-      dividers: [
-        {
-          splitId: node.splitId,
-          direction: node.direction,
-          ratio: node.ratio,
-          branchX: x,
-          branchY: y,
-          branchWidth: width,
-          branchHeight: height,
-          x: x + firstW,
-          y,
-          width: 0,
-          height,
-        },
-        ...left.dividers,
-        ...right.dividers,
-      ],
-    };
+  if (!viewport || !viewport.width || !viewport.height || root.kind === "pane"
+    || layout.panes.every(p => p.width * viewport.width >= MIN_PANE_WIDTH && p.height * viewport.height >= MIN_PANE_HEIGHT)) {
+    return layout;
   }
-  const firstH = height * node.ratio;
-  const top = computeSplitLayout(node.first, x, y, width, firstH);
-  const bottom = computeSplitLayout(node.second, x, y + firstH, width, height - firstH);
-  return {
-    panes: [...top.panes, ...bottom.panes],
-    dividers: [
-      {
-        splitId: node.splitId,
-        direction: node.direction,
-        ratio: node.ratio,
-        branchX: x,
-        branchY: y,
-        branchWidth: width,
-        branchHeight: height,
-        x,
-        y: y + firstH,
-        width,
-        height: 0,
-      },
-      ...top.dividers,
-      ...bottom.dividers,
-    ],
+  return computeSplitLayout(root, viewport, activePaneId);
+}
+
+interface SplitBudget extends SplitViewport {
+  active: boolean;
+}
+
+function splitBudgets(root: SplitNode, viewport: SplitViewport, activePaneId?: string) {
+  const budgets = new Map<SplitNode, SplitBudget>();
+  function count(node: SplitNode): SplitBudget {
+    let units: SplitBudget;
+    if (node.kind === "pane") {
+      units = { width: 1, height: 1, active: node.paneId === activePaneId };
+    } else {
+      const a = count(node.first);
+      const b = count(node.second);
+      units = {
+        width: node.direction === "horizontal" ? a.width + b.width : Math.max(a.width, b.width),
+        height: node.direction === "vertical" ? a.height + b.height : Math.max(a.height, b.height),
+        active: a.active || b.active,
+      };
+    }
+    budgets.set(node, units);
+    return units;
+  }
+  const total = count(root);
+  // If the whole tree cannot fit, reserve one full unit for the input
+  // target and distribute the rest evenly, avoiding exponential shrinkage.
+  const minimum = (pixels: number, extent: number, units: number) => {
+    const focused = Math.min(0.5, pixels / extent);
+    const other = units <= 1 ? focused : Math.min(focused, (1 - focused) / (units - 1));
+    return (n: number, active: boolean) => n * other + (active ? focused - other : 0);
   };
+  const width = minimum(MIN_PANE_WIDTH, viewport.width, total.width);
+  const height = minimum(MIN_PANE_HEIGHT, viewport.height, total.height);
+  for (const budget of budgets.values()) {
+    budget.width = width(budget.width, budget.active);
+    budget.height = height(budget.height, budget.active);
+  }
+  return budgets;
 }
 
-function layoutPaneRects(node: SplitNode): PaneRect[] {
-  return computeSplitLayout(node).panes;
+export function computeSplitLayout(root: SplitNode, viewport?: SplitViewport, activePaneId?: string) {
+  const panes: PaneRect[] = [];
+  const dividers: SplitDividerRect[] = [];
+  const budgets = viewport && splitBudgets(root, viewport, activePaneId);
+  function visit(node: SplitNode, x: number, y: number, width: number, height: number) {
+    if (node.kind === "pane") {
+      panes.push({ paneId: node.paneId, x, y, width, height });
+      return;
+    }
+    const horizontal = node.direction === "horizontal";
+    const axis = horizontal ? "width" : "height";
+    const span = horizontal ? width : height;
+    const first = budgets?.get(node.first)?.[axis] ?? 0;
+    const second = budgets?.get(node.second)?.[axis] ?? 0;
+    const cut = Math.max(first, Math.min(span - second, span * node.ratio));
+    const dx = horizontal ? cut : 0;
+    const dy = horizontal ? 0 : cut;
+    dividers.push({
+      splitId: node.splitId, direction: node.direction, ratio: span ? cut / span : node.ratio,
+      branchX: x, branchY: y, branchWidth: width, branchHeight: height,
+      x: x + dx, y: y + dy, width: horizontal ? 0 : width, height: horizontal ? height : 0,
+    });
+    visit(node.first, x, y, horizontal ? cut : width, horizontal ? height : cut);
+    visit(node.second, x + dx, y + dy, width - dx, height - dy);
+  }
+  visit(root, 0, 0, 1, 1);
+  return { panes, dividers };
 }
 
 export function findAdjacentPane(
   root: SplitNode,
   activePaneId: string,
   direction: FocusDirection,
+  viewport?: SplitViewport,
 ): string | undefined {
-  const rects = layoutPaneRects(root);
+  const rects = getSplitLayout(root, viewport, activePaneId).panes;
   const current = rects.find((rect) => rect.paneId === activePaneId);
   if (!current || rects.length <= 1) return undefined;
 

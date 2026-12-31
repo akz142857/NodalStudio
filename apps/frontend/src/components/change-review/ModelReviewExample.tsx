@@ -84,7 +84,7 @@ function examplePlatform(): NodalStudioPlatform {
     const selected = changes.filter(i => keys.includes(i.key) && i.status !== "resolved");
     const valid = action === "complete" ? changes.every(i => i.status === "resolved")
       : selected.length > 0 && selected.length === keys.length
-      && (batch ? selected.every(i => i.risk !== "high") : action === "seen" || (action === "defer" && text?.trim()));
+      && (batch ? selected.every(i => i.status === "open" && i.risk !== "high") : action === "seen" || (action === "defer" && text?.trim()));
     if (!valid || completed || input.sourceId !== source || input.revision !== String(decisions.length)) {
       return Promise.reject(new Error("This example decision is no longer available."));
     }

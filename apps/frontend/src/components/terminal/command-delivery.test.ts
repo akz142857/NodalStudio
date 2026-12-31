@@ -20,6 +20,34 @@ it("rejects a whole UTF-8 paste and any following Return when an IPC write is st
   expect(writer.write("ok")).toBe(true);
 });
 
+it("finishes a started paste but skips a revoked broadcast between direct inputs", async () => {
+  let release!: () => void;
+  const first = new Promise<void>(resolve => { release = resolve; });
+  const send = vi.fn<(data: Uint8Array) => Promise<void>>().mockResolvedValue(undefined).mockReturnValueOnce(first);
+  const writer = createTerminalInputWriter(send, vi.fn());
+  const paste = "\x1b[200~" + "中".repeat(12_000) + "\x1b[201~";
+  const pasted = vi.fn();
+  const skipped = vi.fn();
+  let enabled = true;
+  const member = () => enabled;
+  writer.write(paste, pasted, member);
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0].length).toBeLessThan(new TextEncoder().encode(paste).length);
+  writer.write("before");
+  writer.write("\r", skipped, member);
+  writer.write("after");
+  enabled = false;
+  release();
+  await vi.waitFor(() => expect(writer.idle).toBe(true));
+  const bytes = Uint8Array.from(send.mock.calls.flatMap(([chunk]) => Array.from(chunk)));
+  expect(new TextDecoder().decode(bytes)).toBe(paste + "beforeafter");
+  expect(pasted).toHaveBeenCalledOnce();
+  expect(skipped).not.toHaveBeenCalled();
+  expect(writer.write("\r", skipped, member)).toBe(true);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(writer.idle).toBe(true);
+});
+
 it("requires approval for an unknown shell and binds it to the same pane, session, directory and edit", () => {
   const request = { requestId: 1, paneId: "p", command: "echo x" };
   const pane: TerminalPaneModel = { paneId: "p", shellName: "zsh", restartNonce: 0, status: "running", sessionId: "s", cwd: "/work" };

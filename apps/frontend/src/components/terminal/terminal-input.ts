@@ -46,7 +46,7 @@ export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">,
 
 /** Send the first keystroke immediately and keep later text and control bytes in PTY order. */
 export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<void>, onPause: (reason: "failed" | "overflow") => void) {
-  const queue: { bytes: Uint8Array; onWritten?: () => void }[] = [];
+  const queue: { bytes: Uint8Array; onWritten?: () => void; canStart?: () => boolean }[] = [];
   let pendingBytes = 0;
   let inFlight = 0;
   let offset = 0;
@@ -69,8 +69,15 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
         const batch = new Uint8Array(Math.min(pendingBytes, MAX_INPUT_BATCH));
         let completions: (() => void)[] | undefined;
         let written = 0;
-        while (written < batch.length) {
+        while (written < batch.length && queue.length) {
           const head = queue[0];
+          // A slow recipient may still have mirrored keys queued after the
+          // group changes. Never split a started UTF-8 or bracketed paste frame.
+          if (offset === 0 && head.canStart && !head.canStart()) {
+            pendingBytes -= head.bytes.length;
+            queue.shift();
+            continue;
+          }
           const count = Math.min(head.bytes.length - offset, batch.length - written);
           batch.set(head.bytes.subarray(offset, offset + count), written);
           written += count;
@@ -81,10 +88,11 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
             offset = 0;
           }
         }
+        if (!written) continue;
         pendingBytes -= written;
         try {
-          inFlight = batch.length;
-          await send(batch);
+          inFlight = written;
+          await send(written === batch.length ? batch : batch.slice(0, written));
         } catch {
           // A failed write may have partially reached the PTY. In particular, discard
           // queued Return so it cannot submit a partially written line.
@@ -108,9 +116,9 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
     get paused() { return paused; },
     get idle() { return !closed && !paused && !sending; },
     get revision() { return revision; },
-    write(input: string | Uint8Array, onWritten?: () => void) {
+    write(input: string | Uint8Array, onWritten?: () => void, canStart?: () => boolean) {
       if (closed || paused || !input.length) return false;
-      // Admit an entire input event or none. Already accepted bytes drain in order.
+      // Reserve room for an entire event. Direct input always drains in order.
       const room = MAX_PENDING_INPUT_BYTES - pendingBytes - inFlight;
       const bytes = input.length > room || queue.length >= MAX_PENDING_INPUT_ITEMS
         ? undefined : typeof input === "string" ? encoder.encode(input) : input;
@@ -120,7 +128,7 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
         onPause("overflow");
         return false;
       }
-      queue.push({ bytes, onWritten });
+      queue.push({ bytes, onWritten, canStart });
       pendingBytes += bytes.length;
       void flush();
       return true;
