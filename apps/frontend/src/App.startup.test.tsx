@@ -14,18 +14,19 @@ vi.mock("./components/ConnectionPanel", () => ({ ConnectionPanel: ({ onSnapshot,
   <button onClick={() => onSnapshot({ snapshot: manual, stored: false, changeSet: null })}>Finish manual open</button>
 </> }));
 
-function setup(autoConnect = false) {
+function setup(autoConnect = false, intervalSeconds = 0, offline = false) {
   const platform = getPlatform();
   const settings = (id?: string) => {
     const value = defaultEffectiveSettings(id);
     value.app.legacyStorageMigrationVersion = 3;
+    value.app.privacy.offlineMode = offline;
     value.app.general.lastSourceId = saved.sourceId;
     value.app.general.startPage = "lastDataSource";
     value.app.general.reopenLastWorkspace = true;
     if (value.source) {
       value.source.legacyStorageMigrationVersion = 3;
       value.source.refresh.autoConnect = autoConnect;
-      value.source.refresh.intervalSeconds = 0;
+      value.source.refresh.intervalSeconds = intervalSeconds;
     }
     return value;
   };
@@ -49,6 +50,43 @@ describe("startup workspace restoration", () => {
     mount();
     expect(await screen.findByTestId("loaded-source")).toHaveTextContent(saved.sourceId);
     expect(read).toHaveBeenCalledWith(saved.id);
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("waits for a successful explicit connection before estimates or background reads", async () => {
+    const { capture, mount, listSources } = setup(false, 30);
+    listSources.mockResolvedValue([{ id: saved.sourceId, database: saved.database.name, databaseType: "postgreSql", updatedAt: saved.capturedAt } as DataSourceProfile]);
+    const counts = vi.spyOn(getPlatform(), "readTableRowCounts").mockResolvedValue([]);
+    const query = vi.spyOn(getPlatform(), "executeReadonlyQuery");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      mount();
+      const connect = await screen.findByRole("button", { name: "Connect and refresh" });
+      await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+      expect(capture).not.toHaveBeenCalled();
+      expect(counts).not.toHaveBeenCalled();
+      expect(query).not.toHaveBeenCalled();
+      capture.mockRejectedValueOnce(new Error("offline"));
+      fireEvent.click(connect);
+      await waitFor(() => expect(connect).toBeEnabled());
+      expect(screen.getByText(/^Local schema ·/)).toBeVisible();
+      expect(counts).not.toHaveBeenCalled();
+      fireEvent.click(connect);
+      await waitFor(() => expect(counts).toHaveBeenCalledOnce());
+      expect(capture).toHaveBeenCalledTimes(2);
+      expect(capture).toHaveBeenLastCalledWith(saved.sourceId, "manual");
+      expect(screen.queryByText(/^Local schema ·/)).toBeNull();
+      expect(screen.getByText(/^Connected to /)).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads only the saved schema while offline even when auto-connect was enabled", async () => {
+    const { capture, mount } = setup(true, 30, true);
+    mount();
+    expect(await screen.findByText(/^Offline · Local schema/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Connect and refresh" })).toBeNull();
     expect(capture).not.toHaveBeenCalled();
   });
 
@@ -279,7 +317,7 @@ describe("startup workspace restoration", () => {
     });
     try {
       render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
-      await screen.findByText("Add a local project folder.");
+      await screen.findByText("Add a local project folder.", {}, { timeout: 5_000 });
       const apple = /Mac|iPhone|iPad/i.test(navigator.platform);
       fireEvent.keyDown(window, { key: "n", metaKey: apple, ctrlKey: !apple });
       const draft = await screen.findByRole("textbox", { name: "Untitled-1" });

@@ -212,7 +212,6 @@
   .query-composer-dock { padding-inline: 16px; }
   .query-user-message { max-width: 95%; }
   .query-model-setup, .query-draft-notice { flex-wrap: wrap; }
-  .query-page .query-toolbar-actions, .query-page .query-toolbar { flex-wrap: wrap; }
 }
 @media (max-height: 640px) {
   .query-conversation-toolbar { padding-block: 4px; }

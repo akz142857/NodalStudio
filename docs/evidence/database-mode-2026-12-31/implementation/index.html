@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Database 工作台 · 改动对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#152531;background:#f5f7fa;font:16px/1.6 system-ui,-apple-system,sans-serif}
+main{width:min(100% - 40px,1520px);margin:34px auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap}
+small,a{color:#456073}a:focus-visible,button:focus-visible{outline:3px solid #158fec;outline-offset:3px}
+h1{font-size:clamp(24px,3vw,38px);margin:4px 0 12px;line-height:1.25}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0 22px}
+button{padding:8px 16px;border:1px solid #c7d2de;border-radius:9px;color:inherit;background:white;font:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#134982;color:white;border-color:transparent}
+button:hover{box-shadow:0 1px 6px #15253129}
+p{margin:0 0 18px}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start}
+figure{margin:0}figcaption{font-weight:600;margin-bottom:8px}
+img{display:block;width:100%;height:auto;background:#fff;border:1px solid #dbe1ea;border-radius:10px}
+footer{padding-top:20px;color:#526374;font-size:14px}
+@media(max-width:900px){section{grid-template-columns:1fr}main{width:calc(100% - 24px);margin:18px auto}button{font-size:14px;padding:6px 10px}}
+</style>
+<main>
+<header><div><small>NodalStudio　/　Database　/　2026-12-31</small><h1>数据库工作台改动对照</h1></div><a href="../index.html">原始评估 ↗</a></header>
+<nav aria-label="选择场景"></nav>
+<p id="description" aria-live="polite"></p>
+<section aria-label="截图对照"></section>
+<footer>点击截图查看原图。界面来自 Chromium 中运行的完整 React 工作台，使用合成数据和模拟平台。示例中的 PROD、时间、账号和结果仅用于验证界面。数据库实测方法及边界见开发计划。</footer>
+</main>
+<script>
+const cases=[
+["提交未知","服务端没有确认提交时，原保存确认立即失效。只有刷新并核对后，才能返回草稿重新预览。","原来 · 确认保存仍可点击","../unknown-1440","现在 · 仅允许核对","unknown-1440"],
+["写入回查","从本次提示直达对应操作。仅展示类型、时间、计数和结果，审计缺失时也要核实数据库。","核对入口","unknown-1440","按操作编号查找本机记录","lookup-1440"],
+["视图草稿","查看已发布数据后再返回，编辑内容和撤销历史随标签保留。","原来 · 返回时修改丢失","../returned-1440","现在 · 草稿仍在，可以继续编辑","returned-1440"],
+["已发布数据","数据来自已发布定义。编辑器保留本地修改，返回时仍可继续编辑。","已发布数据 · 提示草稿已保留","published-1440","返回同一份草稿","returned-1440"],
+["工作区状态","历史结构和只恢复本地结构都暂停实时查询。两个状态有不同的恢复动作。","历史结构 · 返回最新结构","old-query-960","本地结构 · 主动联机","start-960"],
+["首次连接","数据库工作区中央可以直接开始连接，侧栏折叠时同样可用。","原来 · 中央只有说明","../start-960","现在 · 直接添加或打开 SQLite","empty-960"],
+["搜索","同名表显示所属 schema。按 Enter 预览选中的表，另可选择定位到模型或用于查询。","原来 · 回车跳转模型","../search-960","现在 · 留在数据库预览","search-960"],
+["小窗查数","960 × 640，110% 缩放，侧栏展开，三行 SQL。完整结果行由原来的 2 行增至 5 行。","原来 · 960 × 640","../sql-960","现在 · 960 × 640","result-zh-960"],
+["大窗查数","1440 × 920，完整结果行从 6 行增至 10 行。生产环境标记保留在连接与查询目标旁。","原来 · 1440 × 920","../sql-1440","现在 · 1440 × 920","result-zh-1440"],
+["英文布局","相同 SQL 和数据，检查窄窗英文操作与深色主题。","小窗 · 浅色","result-en-960","大窗 · 深色","result-en-1440"]
+]
+const nav=document.querySelector('nav'),view=document.querySelector('section')
+function select(index){
+ const item=cases[index]
+ for(const [i,b] of Array.from(nav.children).entries())b.setAttribute('aria-pressed',String(i===index))
+ document.querySelector('#description').textContent=item[1]
+ view.replaceChildren()
+ for(const i of [2,4]){
+  const figure=document.createElement('figure'),label=document.createElement('figcaption'),link=document.createElement('a'),img=document.createElement('img')
+  label.textContent=img.alt=item[i]
+  link.href=img.src=item[i+1]+'.png'
+  link.target='_blank'
+  link.rel='noopener'
+  link.append(img)
+  figure.append(label,link)
+  view.append(figure)
+ }
+}
+cases.forEach(([name],i)=>{const b=document.createElement('button');b.textContent=name;b.onclick=()=>select(i);nav.append(b)})
+select(0)
+</script>
+</html>

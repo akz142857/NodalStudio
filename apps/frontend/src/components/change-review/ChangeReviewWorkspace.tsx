@@ -27,7 +27,7 @@ function draftKey(data?: Workspace, item?: ChangeReviewItem) {
   return JSON.stringify([data?.sourceId, data?.roundId, item?.key, item?.evidence]);
 }
 
-type Props = { example?: boolean; autoSelectStructure?: boolean; platform: NodalStudioPlatform; sourceId: string; revision: string; onChanged: () => Promise<void>; onLocate: (key: ObjectKey) => boolean | void; onRefresh: () => void; snapshot?: DatabaseSnapshot; initialView?: "impact" | "structure"; initialItemKey?: string; onOpenOntology?: (id: string) => void; onOntologyClosed?: () => void; codeProjectId?: string | null; onOpenCodeLocation?: (target: CodeGraphLocationTarget) => void };
+type Props = { example?: boolean; autoSelectStructure?: boolean; platform: NodalStudioPlatform; sourceId: string; revision: string; onChanged: () => Promise<void>; onLocate: (key: ObjectKey) => boolean | void; onRefresh?: () => void; snapshot?: DatabaseSnapshot; initialView?: "impact" | "structure"; initialItemKey?: string; onOpenOntology?: (id: string) => void; onOntologyClosed?: () => void; codeProjectId?: string | null; onOpenCodeLocation?: (target: CodeGraphLocationTarget) => void };
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveReviewBlastTarget(
@@ -362,7 +362,7 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
       {stale && <p role="alert">{tr("The model and review refer to different snapshots. Refresh the database to continue.", "模型与复核指向不同快照，请刷新数据库后继续。")}</p>}
       {!example && (!captureValid || data.blockedCoverage) && <div className="review-warning" role="alert">
         {reasons[data.coverage] ?? tr("Capture scope changed or the baseline is unavailable. Check business impact before restarting comparison.", "采集范围变化或起点不可用，请先查看业务影响，再重新建立比较起点。")}
-        <Button size="small" disabled={busy} onClick={onRefresh}>{tr("Retry capture", "重新采集")}</Button>
+        <Button size="small" disabled={busy || !onRefresh} onClick={onRefresh}>{tr("Retry capture", "重新采集")}</Button>
       </div>}
       {!data.initialized || data.identityChanged ? <div className="review-start">
         <h3>{data.identityChanged ? tr("Connection identity changed", "连接身份已变化") : t("review.setupTitle")}</h3>
@@ -506,7 +506,7 @@ function ReviewSession({ example, autoSelectStructure, platform, sourceId, revis
     </> : null}
     <footer className="review-footer">
       <span className="review-coverage" title={t("review.purpose")}>{tr("Observed metadata only. Verify permissions, data and rollback separately.", "仅覆盖已观测的元数据。权限、数据回填与回滚需另行验证。")}</span>
-      {!example && <><Button size="small" variant="ghost" disabled={busy} onClick={onRefresh}>{tr("Refresh database", "刷新数据库")}</Button>
+      {!example && <><Button size="small" variant="ghost" disabled={busy || !onRefresh} onClick={onRefresh}>{tr("Refresh database", "刷新数据库")}</Button>
       <Button size="small" variant="ghost" disabled={busy || loading} onClick={() => void reload()}>{tr("Reload review", "重新加载复核")}</Button></>}
       {!example && data?.initialized && !data.identityChanged && <details className="review-restart">
       <summary>{tr("Comparison scope or identity changed?", "比较范围或身份发生变化？")}</summary>

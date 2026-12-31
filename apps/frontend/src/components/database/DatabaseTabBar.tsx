@@ -13,7 +13,6 @@ import { useI18n } from "../../i18n";
 import type { ConnectionEnvironment } from "../../platform";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { databaseNewSqlShortcut, databaseNewTabShortcut, formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
-import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { IconButton } from "../IconButton";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
@@ -38,6 +37,7 @@ export interface DatabaseTabBarProps {
   onReopenClosedTab: () => void;
   onNewSqlTab: () => void;
   onOpenAiCanvas: () => void;
+  onOpenWriteAudit?: () => void;
 }
 
 type TabContextMenuState = {
@@ -115,6 +115,7 @@ export function DatabaseTabBar({
   onReopenClosedTab,
   onNewSqlTab,
   onOpenAiCanvas,
+  onOpenWriteAudit,
 }: DatabaseTabBarProps) {
   const { t } = useI18n();
   const fallbackPrefix = useId();
@@ -568,9 +569,12 @@ export function DatabaseTabBar({
       ) : null}
 
       <div className="db-workbench-tabbar-actions">
-        {environment === "production" ? (
-          <ConnectionEnvironmentBadge environment={environment} compact />
-        ) : null}
+        {onOpenWriteAudit && (
+          <button type="button" className="db-workbench-action-btn" title={t("databaseAudit.title")}
+            aria-label={t("databaseAudit.title")} aria-haspopup="dialog" onClick={() => onOpenWriteAudit()}>
+            <ActionIcon name="history" />
+          </button>
+        )}
         {canRunSql ? (
           <button
             ref={newSqlButtonRef}

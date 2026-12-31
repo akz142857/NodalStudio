@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useMemo, useState } from "react";
+import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
@@ -14,9 +15,9 @@ import type {
   SemanticBundle,
   TableDefinition,
 } from "../../platform";
-import type { ObjectKey, ProgramDefinition, RoutineKind, ViewDefinition } from "../../platform/types";
+import type { ObjectKey, ProgramDefinition, RoutineKind } from "../../platform/types";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
-import type { SchemaDdlTarget } from "../../platform/schema-ddl";
+import { schemaDdlTargetKey, type SchemaDdlTarget } from "../../platform/schema-ddl";
 import type { TableRowCountTarget } from "../../platform/table-row-counts";
 import { ActionIcon } from "../ActionIcon";
 import { ObjectDocument } from "../ObjectDocument";
@@ -28,12 +29,15 @@ import type { QueryActivity } from "../query/QueryPage";
 import { queryWorkspaceKey } from "../query/query-state";
 import type { SavedQuery, SaveQueryOutcome } from "../query/saved-queries";
 import { DatabaseTabBar } from "./DatabaseTabBar";
+import { WriteAuditDialog } from "./WriteAuditDialog";
 import { MySqlEventDesigner } from "./MySqlEventDesigner";
 import { RoutineDesigner } from "./RoutineDesigner";
 import { ViewDesigner } from "./ViewDesigner";
+import type { ViewDraft } from "./view-edit-session";
 import {
   formatDatabaseTabTitle,
   tabIsDirty,
+  tabIsSaving,
   useDatabaseWorkbenchStore,
   type DatabaseObjectTab,
   type DatabaseSqlTab,
@@ -54,6 +58,7 @@ export interface DatabaseWorkbenchProps {
   runtimeKind?: "desktop" | "web";
   historyPreview: boolean;
   querySupported: boolean;
+  onAddConnection?: (engine: "default" | "sqlite") => void;
   liveSqlite: boolean;
   sqliteBinding?: string;
   activeProfile?: DataSourceProfile;
@@ -85,8 +90,8 @@ interface PendingCloseAction {
   kind: "single" | "others" | "right";
   sourceId: string;
   tabId: string;
-  dirtyTabs: { id: string; title: string }[];
-  runningWrite: boolean;
+  dirtyTabs: { id: string; title: string; viewDraft?: ViewDraft }[];
+  runningWrite?: string;
   savingTable?: string;
 }
 
@@ -115,6 +120,7 @@ export function DatabaseWorkbench({
   runtimeKind,
   historyPreview,
   querySupported,
+  onAddConnection,
   liveSqlite,
   sqliteBinding,
   activeProfile,
@@ -150,8 +156,9 @@ export function DatabaseWorkbench({
   const sourceId = snapshot?.sourceId;
   const stack = useDatabaseWorkbenchStore(store, (state) => (sourceId ? state.stacksBySource[sourceId] : undefined));
   const [pendingClose, setPendingClose] = useState<PendingCloseAction>();
+  const [audit, setAudit] = useState<{ sourceId: string; operationId?: string }>();
+  if (audit && (audit.sourceId !== sourceId || !visible || historyPreview || runtimeKind !== "desktop")) setAudit(undefined);
   const [pendingCreatedEvents, setPendingCreatedEvents] = useState<Record<string, { key: ObjectKey; event?: ProgramDefinition }>>({});
-  const [pendingCreatedViews, setPendingCreatedViews] = useState<Record<string, { key: ObjectKey; view?: ViewDefinition }>>({});
   const [pendingCreatedRoutines, setPendingCreatedRoutines] = useState<Record<string, { key: ObjectKey; program?: ProgramDefinition }>>({});
 
   useEffect(() => {
@@ -183,7 +190,9 @@ export function DatabaseWorkbench({
   const canReopenClosed = Boolean(stack && stack.recentlyClosed.length > 0);
   const isDesktop = runtimeKind === "desktop";
   const canRunSql = Boolean(isDesktop && snapshot && querySupported && !historyPreview);
-  const canOpenAiCanvas = Boolean(isDesktop && snapshot && !historyPreview);
+  const canOpenAiCanvas = canRunSql;
+  const openWriteAudit = isDesktop && sourceId && !historyPreview
+    ? (operationId?: string) => setAudit({ sourceId, operationId }) : undefined;
   const aiCanvasLabel = t("databaseWorkbench.aiCanvas");
   const tabLabels = useMemo<DatabaseTabLabels>(() => ({
     newEvent: t("mysqlEvent.newEventTab"),
@@ -193,7 +202,8 @@ export function DatabaseWorkbench({
     newProcedure: t("routineDesigner.newProcedureTab"),
   }), [t]);
 
-  const activePendingClose = pendingClose && pendingClose.sourceId === sourceId ? pendingClose : undefined;
+  const activePendingClose = visible && pendingClose?.sourceId === sourceId ? pendingClose : undefined;
+  if (pendingClose && !activePendingClose) setPendingClose(undefined);
 
   function requestClose(kind: PendingCloseAction["kind"], tabId: string, confirmed?: PendingCloseAction) {
     if (!sourceId) return;
@@ -209,25 +219,31 @@ export function DatabaseWorkbench({
     const targets = kind === "single" ? [currentTabs[index]]
       : kind === "others" ? currentTabs.filter((tab) => tab.id !== tabId)
         : currentTabs.slice(index + 1);
-    const saving = targets.find((tab) => tab.kind === "table" && tab.edits.getState().saving);
+    const saving = targets.find(tabIsSaving);
     if (saving) {
-      setPendingClose({ kind, sourceId, tabId, dirtyTabs: [], runningWrite: false,
+      setPendingClose({ kind, sourceId, tabId, dirtyTabs: [],
         savingTable: formatDatabaseTabTitle(saving, aiCanvasLabel, tabLabels) });
+      return;
+    }
+    const writing = targets.find((tab) => tab.kind === "sql" && queryActivities[tab.id] === "writing");
+    if (writing) {
+      setPendingClose({ kind, sourceId, tabId, dirtyTabs: [],
+        runningWrite: formatDatabaseTabTitle(writing, aiCanvasLabel, tabLabels) });
       return;
     }
     const dirtyTabs = targets.filter(tabIsDirty).map((tab) => ({
       id: tab.id,
       title: formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels),
+      viewDraft: tab.kind === "object" ? tab.viewEdits?.getState().pending?.draft : undefined,
     }));
-    const runningWrite = targets.some((tab) => queryActivities[tab.id] === "writing");
-    if ((runningWrite && !confirmed?.runningWrite)
-      || dirtyTabs.some(({ id }) => !confirmed?.dirtyTabs.some((tab) => tab.id === id))) {
-      setPendingClose({ kind, sourceId, tabId, dirtyTabs, runningWrite });
+    const reviewedDrafts = confirmed && new Map(confirmed.dirtyTabs.map((tab) => [tab.id, tab.viewDraft]));
+    if (dirtyTabs.some(({ id, viewDraft }) => !reviewedDrafts?.has(id) || reviewedDrafts.get(id) !== viewDraft)) {
+      setPendingClose({ kind, sourceId, tabId, dirtyTabs });
       return;
     }
-    if (kind === "single") state.closeTab(sourceId, tabId);
-    else if (kind === "others") state.closeOtherTabs(sourceId, tabId);
-    else state.closeTabsToRight(sourceId, tabId);
+    if (kind === "single") state.closeTab(sourceId, tabId, { reviewedDrafts });
+    else if (kind === "others") state.closeOtherTabs(sourceId, tabId, { reviewedDrafts });
+    else state.closeTabsToRight(sourceId, tabId, { reviewedDrafts });
     setPendingClose(undefined);
   }
 
@@ -335,6 +351,7 @@ export function DatabaseWorkbench({
     }> = [];
     for (const tab of tabs) {
       if (tab.kind !== "object" || !(tab.id === retainedActiveTabId || Boolean(tab.dirty))) continue;
+      if (tab.key.kind !== "event") continue;
       if (tab.createEvent) {
         entries.push({ tab, mode: "create", schema: tab.key.schema });
         continue;
@@ -356,52 +373,6 @@ export function DatabaseWorkbench({
     }
     return entries;
   }, [retainedActiveTabId, pendingCreatedEvents, snapshot, sourceId, tabs]);
-
-  const retainedViewTabs = useMemo<Array<{
-    tab: DatabaseObjectTab;
-    mode: "create" | "edit";
-    schema: string;
-    view?: ViewDefinition;
-    defaultMaterialized?: boolean;
-  }>>(() => {
-    if (!sourceId || !snapshot) return [];
-    const entries: Array<{
-      tab: DatabaseObjectTab;
-      mode: "create" | "edit";
-      schema: string;
-      view?: ViewDefinition;
-      defaultMaterialized?: boolean;
-    }> = [];
-    for (const tab of tabs) {
-      if (tab.kind !== "object" || !(tab.id === retainedActiveTabId || Boolean(tab.dirty))) continue;
-      if (tab.createView) {
-        entries.push({
-          tab,
-          mode: "create",
-          schema: tab.key.schema,
-          defaultMaterialized: Boolean(tab.createViewMaterialized),
-        });
-        continue;
-      }
-      if (tab.key.kind !== "view") continue;
-      const shouldShowDesigner = Boolean(tab.showDefinition) || !(isDesktop && querySupported && !historyPreview);
-      if (!shouldShowDesigner) continue;
-      const docObject = findDocumentObject(snapshot, tab.key);
-      if (docObject && "materialized" in docObject) {
-        entries.push({ tab, mode: "edit", schema: docObject.key.schema, view: docObject });
-        continue;
-      }
-      const pending = pendingCreatedViews[`${sourceId}:${tab.id}`];
-      if (
-        pending
-        && pending.key.schema === tab.key.schema
-        && pending.key.name === tab.key.name
-      ) {
-        entries.push({ tab, mode: "edit", schema: tab.key.schema, view: pending.view });
-      }
-    }
-    return entries;
-  }, [retainedActiveTabId, historyPreview, isDesktop, pendingCreatedViews, querySupported, snapshot, sourceId, tabs]);
 
   const retainedRoutineTabs = useMemo<Array<{
     tab: DatabaseObjectTab;
@@ -470,11 +441,6 @@ export function DatabaseWorkbench({
     && retainedEventTabs.some((entry) => entry.tab.id === activeTab.id),
   );
 
-  const activeHandledByView = Boolean(
-    activeTab?.kind === "object"
-    && retainedViewTabs.some((entry) => entry.tab.id === activeTab.id),
-  );
-
   const activeHandledByRoutine = Boolean(
     activeTab?.kind === "object"
     && retainedRoutineTabs.some((entry) => entry.tab.id === activeTab.id),
@@ -485,9 +451,17 @@ export function DatabaseWorkbench({
     if (!snapshot || !sourceId) {
       return (
         <EmptyState
-          className="table-data-empty"
-          icon={<ActionIcon name="grid" />}
+          className="table-data-empty ds-surface"
+          icon={<ActionIcon name="database" />}
           title={t(runtimeKind === "web" ? "tableData.desktopOnly" : "tableData.openDatabase")}
+          actions={isDesktop && onAddConnection ? (
+            <div className="db-workbench-empty-actions">
+              <Button variant="primary" onClick={() => onAddConnection("default")}>
+                <ActionIcon name="add" />{t("business.addDatabase")}
+              </Button>
+              <Button onClick={() => onAddConnection("sqlite")}>{t("dbContext.sqlite")}</Button>
+            </div>
+          ) : undefined}
         />
       );
     }
@@ -496,19 +470,11 @@ export function DatabaseWorkbench({
         <EmptyState
           className="table-data-empty ds-surface"
           icon={<ActionIcon name="database" />}
-          title={t(
-            runtimeKind === "web"
-              ? "objects.chooseDatabaseObject"
-              : historyPreview
-                ? "tableData.latestModel"
-                : "objects.chooseDatabaseObject",
-          )}
+          title={t("objects.chooseDatabaseObject")}
           description={t(
             runtimeKind === "web"
               ? "databaseWorkbench.webReadOnlyHint"
-              : historyPreview
-                ? "tableData.latestModel"
-                : "databaseWorkbench.emptyHint",
+              : canRunSql ? "databaseWorkbench.emptyHint" : "objects.chooseDatabaseObjectHint",
           )}
           actions={canRunSql ? (
             <div className="db-workbench-empty-actions">
@@ -544,7 +510,7 @@ export function DatabaseWorkbench({
           <EmptyState
             className="table-data-empty"
             icon={<ActionIcon name="grid" />}
-            title={t(runtimeKind === "web" ? "tableData.desktopOnly" : "tableData.latestModel")}
+            title={t(runtimeKind === "web" ? "tableData.desktopOnly" : historyPreview ? "tableData.latestModel" : "dbContext.paused")}
             description={runtimeKind === "web" ? t("databaseWorkbench.tableReadOnlyWeb") : undefined}
           />
         );
@@ -553,6 +519,7 @@ export function DatabaseWorkbench({
         <TableDataPreview
           key={activeTab.id}
           editSession={activeTab.edits}
+          onOpenWriteAudit={openWriteAudit}
           platform={platform}
           snapshot={snapshot}
           table={table}
@@ -570,9 +537,74 @@ export function DatabaseWorkbench({
     }
 
     if (activeTab.kind === "object") {
-      if (activeHandledByEvent || activeHandledByView || activeHandledByRoutine) return null;
+      if (activeHandledByEvent || activeHandledByRoutine) return null;
 
-      const docObject = findDocumentObject(snapshot, activeTab.key);
+      const docObject = activeTab.createView ? undefined : findDocumentObject(snapshot, activeTab.key);
+      if (activeTab.key.kind === "view") {
+        const tab = activeTab;
+        const mode = tab.createView ? "create" : "edit";
+        const committed = tab.viewEdits?.getState().committed;
+        const useReceipt = committed && !historyPreview && committed.snapshotId === snapshot.id && ddlTarget
+          && committed.target === schemaDdlTargetKey(ddlTarget) && committed.view.key.schema === tab.key.schema
+          && committed.view.key.name === tab.key.name;
+        const view = useReceipt ? committed.view : docObject && "materialized" in docObject ? docObject : undefined;
+        const canBrowseData = Boolean(view && docObject && canRunSql);
+        // Only the active designer mounts. Draft, history and in-flight actions live in the tab.
+        if (tab.createView || (view ? tab.showDefinition || !canBrowseData : tab.dirty && !historyPreview)) {
+          return (
+            <div
+              key={`${sourceId}:${tab.id}`}
+              className="table-data-host"
+              hidden={!visible}
+            >
+              <ViewDesigner
+                key={historyPreview ? "history" : "current"}
+                editSession={historyPreview ? undefined : tab.viewEdits}
+                mode={mode}
+                platform={platform}
+                snapshot={snapshot}
+                schema={tab.key.schema}
+                view={view}
+                defaultMaterialized={tab.createViewMaterialized}
+                ddlTarget={ddlTarget}
+                connectionName={activeProfile?.displayName}
+                connectionEnvironment={connectionEnvironment}
+                readOnlyLock={readOnlyLock}
+                historyPreview={historyPreview}
+                runtimeKind={runtimeKind}
+                onOpenViewData={canBrowseData ? () => {
+                  store.getState().updateObjectTab(sourceId, tab.id, { showDefinition: false });
+                } : undefined}
+                onOpenSqlTab={(sql, title) => {
+                  store.getState().openSqlTab(sourceId, { sql, title });
+                }}
+                onDdlCommitted={onSchemaDdlCommitted}
+                onViewCreated={mode === "create" ? (key) => {
+                  store.getState().updateObjectTab(sourceId, tab.id, {
+                    key,
+                    createView: false,
+                    createViewMaterialized: false,
+                    showDefinition: true,
+                  });
+                } : undefined}
+                onViewDropped={mode === "edit" ? () => {
+                  store.getState().closeTab(sourceId, tab.id, { recordHistory: false });
+                } : undefined}
+                onSelectObject={mode === "edit" ? (key) => {
+                  store.getState().openObjectTab(sourceId, key);
+                } : undefined}
+                onSelectTable={mode === "edit" ? (table) => {
+                  if (isDesktop && querySupported && !historyPreview) {
+                    store.getState().openTableTab(sourceId, table.key.schema, table.key.name);
+                  } else {
+                    onLocateTable(table);
+                  }
+                } : undefined}
+              />
+            </div>
+          );
+        }
+      }
       if (!docObject) {
         return (
           <EmptyState
@@ -585,9 +617,17 @@ export function DatabaseWorkbench({
       }
       const canBrowseView = "materialized" in docObject && !activeTab.showDefinition && isDesktop && querySupported && !historyPreview;
       if (canBrowseView) {
-        return (
+        return <>
+          {activeTab.dirty && (
+            <div className="obj-designer-banners">
+              <div className="obj-designer-banner" data-tone="info" role="status">
+                <ActionIcon name="info" />
+                <span>{t("viewDesigner.publishedNotice")}</span>
+              </div>
+            </div>
+          )}
           <TableDataPreview
-            key={`${sourceId}:view:${docObject.key.schema}:${docObject.key.name}`}
+            key={activeTab.id}
             platform={platform}
             snapshot={snapshot}
             table={docObject}
@@ -597,9 +637,10 @@ export function DatabaseWorkbench({
             historyPreview={historyPreview}
             panelWidth={rowPanelWidth}
             onPanelWidthChange={onRowPanelWidthChange}
+            hasDefinitionDraft={activeTab.dirty}
             onShowDefinition={() => store.getState().updateObjectTab(sourceId, activeTab.id, { showDefinition: true })}
           />
-        );
+        </>;
       }
       const isBrowsableViewDef = docObject.key.kind === "view" && isDesktop && querySupported && !historyPreview;
       return (
@@ -642,6 +683,7 @@ export function DatabaseWorkbench({
     }
 
     // ai-canvas tab
+    if (isDesktop && (historyPreview || !querySupported)) return null;
     if (!isDesktop) {
       return (
         <EmptyState
@@ -694,6 +736,7 @@ export function DatabaseWorkbench({
             active={active}
             sessionKeyOverride={tab.sessionId}
             workbenchTabMode="sql"
+            executionPaused={historyPreview || !querySupported}
             platform={platform}
             snapshot={snapshot}
             runtimeKind={runtimeKind}
@@ -720,6 +763,7 @@ export function DatabaseWorkbench({
               ...(saved ? { title: saved.name } : {}),
             })}
             onActivityChange={(activity) => setQueryActivities((current) => current[tab.id] === activity ? current : { ...current, [tab.id]: activity })}
+            onOpenWriteAudit={openWriteAudit}
             onOpenAiCanvas={() => store.getState().openAiCanvasTab(sqlSourceId, { title: aiCanvasLabel })}
           />
         </Suspense>
@@ -752,6 +796,7 @@ export function DatabaseWorkbench({
           onRequestCloseTabsToRight={(id) => requestClose("right", id)}
           onReopenClosedTab={() => { store.getState().reopenLastClosedTab(sourceId); }}
           onNewSqlTab={() => { store.getState().openSqlTab(sourceId); }}
+          onOpenWriteAudit={openWriteAudit}
           onOpenAiCanvas={() => { store.getState().openAiCanvasTab(sourceId, { title: aiCanvasLabel }); }}
         />
       ) : null}
@@ -799,6 +844,7 @@ export function DatabaseWorkbench({
             >
               <TableDataPreview
                 editSession={tab.edits}
+                onOpenWriteAudit={openWriteAudit}
                 platform={platform}
                 snapshot={snapshot!}
                 table={table}
@@ -859,70 +905,6 @@ export function DatabaseWorkbench({
                   });
                 } : undefined}
                 onEventDropped={mode === "edit" ? () => {
-                  if (sourceId) store.getState().closeTab(sourceId, tab.id, { recordHistory: false });
-                } : undefined}
-                onSelectObject={mode === "edit" ? (key) => {
-                  if (sourceId) store.getState().openObjectTab(sourceId, key);
-                } : undefined}
-                onSelectTable={mode === "edit" ? (table) => {
-                  if (sourceId && isDesktop && querySupported && !historyPreview) {
-                    store.getState().openTableTab(sourceId, table.key.schema, table.key.name);
-                  } else {
-                    onLocateTable(table);
-                  }
-                } : undefined}
-              />
-            </div>
-          );
-        })}
-        {retainedViewTabs.map(({ tab, mode, schema, view, defaultMaterialized }) => {
-          const isTabActive = visible && activeTab?.id === tab.id;
-          const canBrowseData = mode === "edit" && isDesktop && querySupported && !historyPreview;
-          return (
-            <div
-              key={`${sourceId}:${tab.id}`}
-              className="table-data-host"
-              hidden={!isTabActive}
-            >
-              <ViewDesigner
-                mode={mode}
-                platform={platform}
-                snapshot={snapshot!}
-                schema={schema}
-                view={view}
-                defaultMaterialized={defaultMaterialized}
-                ddlTarget={ddlTarget}
-                connectionName={activeProfile?.displayName}
-                connectionEnvironment={connectionEnvironment}
-                readOnlyLock={readOnlyLock}
-                historyPreview={historyPreview}
-                runtimeKind={runtimeKind}
-                onDirtyChange={(dirty) => {
-                  if (sourceId) store.getState().setTabDirty(sourceId, tab.id, dirty);
-                }}
-                onOpenViewData={canBrowseData ? () => {
-                  if (sourceId) store.getState().updateObjectTab(sourceId, tab.id, { showDefinition: false });
-                } : undefined}
-                onOpenSqlTab={(sql, title) => {
-                  if (sourceId) store.getState().openSqlTab(sourceId, { sql, title });
-                }}
-                onDdlCommitted={onSchemaDdlCommitted}
-                onViewCreated={mode === "create" ? (key, createdView) => {
-                  if (!sourceId) return;
-                  setPendingCreatedViews((current) => ({
-                    ...current,
-                    [`${sourceId}:${tab.id}`]: { key, view: createdView },
-                  }));
-                  store.getState().updateObjectTab(sourceId, tab.id, {
-                    key,
-                    createView: false,
-                    createViewMaterialized: false,
-                    showDefinition: true,
-                    dirty: false,
-                    preview: false,
-                  });
-                } : undefined}
-                onViewDropped={mode === "edit" ? () => {
                   if (sourceId) store.getState().closeTab(sourceId, tab.id, { recordHistory: false });
                 } : undefined}
                 onSelectObject={mode === "edit" ? (key) => {
@@ -1001,9 +983,15 @@ export function DatabaseWorkbench({
           ? renderSqlTab(tab, sourceId) : null) : null}
         {renderActiveTabBody()}
       </div>
+      {audit && audit.sourceId === sourceId && openWriteAudit && snapshot && (
+        <WriteAuditDialog key={audit.sourceId} platform={platform} sourceId={audit.sourceId}
+          sourceLabel={activeProfile?.id === sourceId ? activeProfile.displayName : snapshot.database.name}
+          parentId={activeProfile?.id === sourceId ? activeProfile.serverSourceId ?? undefined : undefined}
+          operationId={audit.operationId} onDismiss={() => setAudit(undefined)} />
+      )}
       {activePendingClose ? (
         <ModalSurface
-          key={activePendingClose.savingTable === undefined ? "confirm" : "saving"}
+          key={activePendingClose.savingTable === undefined && activePendingClose.runningWrite === undefined ? "confirm" : "saving"}
           labelledBy={dirtyCloseTitleId}
           describedBy={dirtyCloseDescId}
           onDismiss={() => setPendingClose(undefined)}
@@ -1011,10 +999,10 @@ export function DatabaseWorkbench({
           <div className="db-workbench-dialog-backdrop" role="presentation">
             <section className="db-workbench-dialog ds-surface">
               <h3 id={dirtyCloseTitleId}>{t(activePendingClose.savingTable !== undefined ? "queryExecution.tabActivity.writing"
-                : activePendingClose.runningWrite ? "queryExecution.closeDuringWrite" : "databaseWorkbench.dirtyCloseTitle")}</h3>
+                : activePendingClose.runningWrite !== undefined ? "queryExecution.closeDuringWrite" : "databaseWorkbench.dirtyCloseTitle")}</h3>
               <div id={dirtyCloseDescId}>
                 {activePendingClose.savingTable !== undefined && <p>{t("databaseWorkbench.savingCloseBlocked", { value0: activePendingClose.savingTable })}</p>}
-                {activePendingClose.runningWrite && <p>{t("queryExecution.closeDuringWriteDetail")}</p>}
+                {activePendingClose.runningWrite !== undefined && <p>{t("queryExecution.closeDuringWriteDetail", { tab: activePendingClose.runningWrite })}</p>}
                 {activePendingClose.dirtyTabs.length > 0 && <p>{activePendingClose.dirtyTabs.length === 1
                   ? t("databaseWorkbench.dirtyCloseSingle", { value0: activePendingClose.dirtyTabs[0].title })
                   : t("databaseWorkbench.dirtyCloseMultiple", {
@@ -1030,7 +1018,7 @@ export function DatabaseWorkbench({
                 >
                   {t("databaseWorkbench.dirtyCloseCancel")}
                 </button>
-                {activePendingClose.savingTable === undefined && <button
+                {activePendingClose.savingTable === undefined && activePendingClose.runningWrite === undefined && <button
                   type="button"
                   className="ds-danger"
                   onClick={() => requestClose(activePendingClose.kind, activePendingClose.tabId, activePendingClose)}

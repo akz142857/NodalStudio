@@ -1,9 +1,10 @@
 import { workspaceStorage } from "../../platform/workspace-storage";
 import { createStore, useStore, type StoreApi } from "zustand";
 import type { ObjectKey } from "../../platform";
-import { loadQuerySession, queryWorkspaceKey, saveQuerySession, type DraftOrigin } from "../query/query-state";
+import { forgetClosedQuerySession, loadQuerySession, queryWorkspaceKey, saveQuerySession, type DraftOrigin } from "../query/query-state";
 import type { SavedQuery } from "../query/saved-queries";
 import { createTableEditSession, type TableEditSession } from "./table-edit-session";
+import { createViewEditSession, type ViewDraft, type ViewEditSession } from "./view-edit-session";
 
 export const WORKBENCH_TABS_STORAGE_KEY = "nodalstudio.db-workbench-tabs.v1";
 const MAX_RECENTLY_CLOSED = 20;
@@ -22,6 +23,7 @@ export type DatabaseObjectTab = {
   id: string;
   kind: "object";
   key: ObjectKey;
+  viewEdits?: ViewEditSession;
   showDefinition?: boolean;
   createEvent?: boolean;
   createView?: boolean;
@@ -70,6 +72,10 @@ export interface OpenSqlTabOptions {
   sessionId?: string;
 }
 
+interface CloseOptions {
+  reviewedDrafts?: ReadonlyMap<string, ViewDraft | undefined>;
+}
+
 export interface DatabaseWorkbenchState {
   stacksBySource: Record<string, SourceTabStack>;
   ensureSource: (sourceId: string) => SourceTabStack;
@@ -95,9 +101,9 @@ export interface DatabaseWorkbenchState {
     tabId: string,
     patch: Partial<Pick<DatabaseObjectTab, "key" | "showDefinition" | "createEvent" | "createView" | "createViewMaterialized" | "createRoutine" | "preview" | "dirty">>,
   ) => void;
-  closeTab: (sourceId: string, tabId: string, options?: { recordHistory?: boolean }) => void;
-  closeOtherTabs: (sourceId: string, keepTabId: string) => void;
-  closeTabsToRight: (sourceId: string, tabId: string) => void;
+  closeTab: (sourceId: string, tabId: string, options?: CloseOptions & { recordHistory?: boolean }) => void;
+  closeOtherTabs: (sourceId: string, keepTabId: string, options?: CloseOptions) => void;
+  closeTabsToRight: (sourceId: string, tabId: string, options?: CloseOptions) => void;
   reopenLastClosedTab: (sourceId: string) => DatabaseWorkbenchTab | undefined;
   detachSavedQuery: (sourceId: string, savedQueryId: string) => void;
   removeSource: (sourceId: string) => void;
@@ -118,6 +124,17 @@ function makeTabId(prefix: string): string {
 
 export function tabIsDirty(tab: DatabaseWorkbenchTab): boolean {
   return tab.kind !== "ai-canvas" && Boolean(tab.dirty);
+}
+
+export function tabIsSaving(tab: DatabaseWorkbenchTab): boolean {
+  if (tab.kind === "table") return tab.edits.getState().saving;
+  return tab.kind === "object" && Boolean(tab.viewEdits?.getState().executing);
+}
+
+function canClose(tab: DatabaseWorkbenchTab, options?: CloseOptions) {
+  if (tabIsSaving(tab)) return false;
+  const draft = tab.kind === "object" && tab.viewEdits?.getState().pending?.draft;
+  return !draft || options?.reviewedDrafts?.get(tab.id) === draft;
 }
 
 export interface DatabaseTabLabels {
@@ -174,7 +191,9 @@ function isObjectKey(value: unknown): value is ObjectKey {
   );
 }
 
-function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
+type ViewSessionFactory = (sourceId: string, tabId: string) => ViewEditSession;
+
+function parsePersistedTab(raw: unknown, sourceId: string, viewSession: ViewSessionFactory): DatabaseWorkbenchTab | undefined {
   if (!raw || typeof raw !== "object" || !("id" in raw) || typeof raw.id !== "string" || !("kind" in raw)) {
     return undefined;
   }
@@ -197,6 +216,7 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
         id: entry.id as string,
         kind: "object",
         key: { kind: entry.key.kind, schema: entry.key.schema, name: entry.key.name },
+        viewEdits: entry.key.kind === "view" ? viewSession(sourceId, raw.id) : undefined,
         showDefinition: typeof entry.showDefinition === "boolean" ? entry.showDefinition : undefined,
         createEvent: entry.createEvent === true ? true : undefined,
         createView: entry.createView === true ? true : undefined,
@@ -238,7 +258,7 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
   }
 }
 
-function readPersistedStacks(): Record<string, SourceTabStack> {
+function readPersistedStacks(viewSession: ViewSessionFactory): Record<string, SourceTabStack> {
   try {
     const raw = workspaceStorage.getItem(WORKBENCH_TABS_STORAGE_KEY);
     if (!raw) return {};
@@ -249,7 +269,7 @@ function readPersistedStacks(): Record<string, SourceTabStack> {
       if (!value || typeof value !== "object") continue;
       const entry = value as Record<string, unknown>;
       const tabs = Array.isArray(entry.tabs)
-        ? entry.tabs.map(parsePersistedTab).filter((tab): tab is DatabaseWorkbenchTab => Boolean(tab))
+        ? entry.tabs.map((raw) => parsePersistedTab(raw, sourceId, viewSession)).filter((tab): tab is DatabaseWorkbenchTab => Boolean(tab))
         : [];
       const activeTabId = typeof entry.activeTabId === "string" && tabs.some((tab) => tab.id === entry.activeTabId)
         ? entry.activeTabId
@@ -366,9 +386,14 @@ function pushRecentlyClosed(current: DatabaseWorkbenchTab[], closed: DatabaseWor
   if (closed.length === 0) return current;
   const sanitized = closed.map((tab) => (
     tab.kind === "table" ? { ...tab, dirty: false, edits: createTableEditSession() }
+      : tab.kind === "object" && tab.viewEdits ? { ...tab, dirty: false, viewEdits: undefined }
       : tab.kind === "ai-canvas" ? tab : { ...tab, dirty: false }
   ));
-  return [...current, ...sanitized].slice(-MAX_RECENTLY_CLOSED);
+  const combined = [...current, ...sanitized];
+  for (const tab of combined.slice(0, -MAX_RECENTLY_CLOSED)) {
+    if (tab.kind === "sql") forgetClosedQuerySession(tab.sessionId);
+  }
+  return combined.slice(-MAX_RECENTLY_CLOSED);
 }
 
 function sameObjectKey(left: ObjectKey, right: ObjectKey): boolean {
@@ -390,17 +415,36 @@ function replacePreviewOrAppend<T extends DatabaseTableTab | DatabaseObjectTab>(
 }
 
 export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
-  return createStore<DatabaseWorkbenchState>((set, get) => {
-    const commitStack = (sourceId: string, nextStack: SourceTabStack) => {
+  // A preview may be replaced in the very same event as the first keystroke.
+  // Track only retention transitions here, independently of React mount/commit.
+  const viewSession: ViewSessionFactory = (sourceId, tabId) => {
+    const session = createViewEditSession();
+    session.subscribe((next, previous) => {
+      const changed = Boolean(next.pending) !== Boolean(previous.pending);
+      if (!changed && !(next.executing && !previous.executing && !next.pending)) return;
+      const state = store.getState();
+      const tab = state.stacksBySource[sourceId]?.tabs.find((item) => item.id === tabId);
+      // Reopening reuses the id but owns a fresh session.
+      if (tab?.kind !== "object" || tab.viewEdits !== session) return;
+      if (changed) state.setTabDirty(sourceId, tabId, Boolean(next.pending));
+      else state.pinTab(sourceId, tabId);
+    });
+    return session;
+  };
+  const store = createStore<DatabaseWorkbenchState>((set, get) => {
+    const commitStack = (sourceId: string, nextStack: SourceTabStack, persist = true) => {
       set((state) => {
+        const previous = state.stacksBySource[sourceId];
+        if (previous?.tabs === nextStack.tabs && previous.activeTabId === nextStack.activeTabId
+          && previous.recentlyClosed === nextStack.recentlyClosed && previous.sqlCounter === nextStack.sqlCounter) return state;
         const stacksBySource = { ...state.stacksBySource, [sourceId]: nextStack };
-        writePersistedStacks(stacksBySource);
+        if (persist) writePersistedStacks(stacksBySource);
         return { stacksBySource };
       });
     };
 
     return {
-      stacksBySource: readPersistedStacks(),
+      stacksBySource: {},
 
       ensureSource(sourceId) {
         const { stack, seeded } = getOrSeedStack(get().stacksBySource, sourceId);
@@ -458,10 +502,12 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           commitStack(sourceId, { ...stack, tabs: nextTabs, activeTabId: updated.id });
           return updated;
         }
+        const id = makeTabId("obj");
         const created: DatabaseObjectTab = {
-          id: makeTabId("obj"),
+          id,
           kind: "object",
           key: { kind: key.kind, schema: key.schema, name: key.name },
+          viewEdits: key.kind === "view" ? viewSession(sourceId, id) : undefined,
           showDefinition: options?.showDefinition,
           preview: !pin,
           dirty: false,
@@ -509,11 +555,13 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           commitStack(sourceId, { ...stack, activeTabId: existing.id });
           return existing;
         }
+        const id = makeTabId("obj");
         const created: DatabaseObjectTab = {
-          id: makeTabId("obj"),
+          id,
           kind: "object",
           key: { kind: "view", schema, name: options?.title?.trim() || (materialized ? "New Materialized View" : "New View") },
           showDefinition: true,
+          viewEdits: viewSession(sourceId, id),
           createView: true,
           ...(materialized ? { createViewMaterialized: true } : {}),
           preview: false,
@@ -662,6 +710,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         if (!stack) return;
         const target = stack.tabs.find((tab) => tab.id === tabId);
         if (!target || target.kind === "ai-canvas") return;
+        if (!dirty && target.kind === "object" && target.viewEdits?.getState().pending) return;
         const alreadySame = Boolean(target.dirty) === dirty && (!dirty || !target.preview);
         if (alreadySame) return;
         const nextTabs = stack.tabs.map((tab) => {
@@ -669,7 +718,8 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           if (tab.kind === "sql") return { ...tab, dirty };
           return { ...tab, dirty, preview: dirty ? false : tab.preview };
         });
-        commitStack(sourceId, { ...stack, tabs: nextTabs });
+        // A dirty flag is memory-only. Pinning is the only persisted change here.
+        commitStack(sourceId, { ...stack, tabs: nextTabs }, dirty && target.preview);
       },
 
       updateSqlTab(sourceId, tabId, patch) {
@@ -697,6 +747,11 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const target = stack.tabs.find((tab): tab is DatabaseObjectTab => tab.id === tabId && tab.kind === "object");
         if (!target) return;
         const next: DatabaseObjectTab = { ...target, ...patch };
+        if (target.viewEdits?.getState().pending) {
+          if (!sameObjectKey(next.key, target.key)) return;
+          next.dirty = true;
+        }
+        if (next.dirty || target.viewEdits?.getState().executing) next.preview = false;
         if (
           sameObjectKey(next.key, target.key)
           && next.showDefinition === target.showDefinition
@@ -719,12 +774,14 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const index = stack.tabs.findIndex((tab) => tab.id === tabId);
         if (index < 0) return;
         const closed = stack.tabs[index];
+        if (!canClose(closed, options)) return;
         const nextTabs = stack.tabs.filter((tab) => tab.id !== tabId);
         let nextActive = stack.activeTabId;
         if (stack.activeTabId === tabId) {
           nextActive = nextTabs[index]?.id ?? nextTabs[index - 1]?.id;
         }
         const recordHistory = options?.recordHistory ?? true;
+        if (!recordHistory && closed.kind === "sql") forgetClosedQuerySession(closed.sessionId);
         commitStack(sourceId, {
           ...stack,
           tabs: nextTabs,
@@ -733,13 +790,13 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         });
       },
 
-      closeOtherTabs(sourceId, keepTabId) {
+      closeOtherTabs(sourceId, keepTabId, options) {
         const stack = get().stacksBySource[sourceId];
         if (!stack) return;
         const kept = stack.tabs.find((tab) => tab.id === keepTabId);
         if (!kept) return;
         const closed = stack.tabs.filter((tab) => tab.id !== keepTabId);
-        if (closed.length === 0) return;
+        if (closed.length === 0 || closed.some((tab) => !canClose(tab, options))) return;
         commitStack(sourceId, {
           ...stack,
           tabs: [kept],
@@ -748,13 +805,14 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         });
       },
 
-      closeTabsToRight(sourceId, tabId) {
+      closeTabsToRight(sourceId, tabId, options) {
         const stack = get().stacksBySource[sourceId];
         if (!stack) return;
         const index = stack.tabs.findIndex((tab) => tab.id === tabId);
         if (index < 0 || index === stack.tabs.length - 1) return;
         const kept = stack.tabs.slice(0, index + 1);
         const closed = stack.tabs.slice(index + 1);
+        if (closed.some((tab) => !canClose(tab, options))) return;
         const nextActive = kept.some((tab) => tab.id === stack.activeTabId)
           ? stack.activeTabId
           : kept[kept.length - 1]?.id;
@@ -778,6 +836,13 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
             return tab.schema === reopened.schema && tab.name === reopened.name;
           }
           if (tab.kind === "object" && reopened.kind === "object") {
+            if (tab.key.schema !== reopened.key.schema) return false;
+            if (tab.createView || reopened.createView) {
+              return Boolean(tab.createView && reopened.createView)
+                && Boolean(tab.createViewMaterialized) === Boolean(reopened.createViewMaterialized);
+            }
+            if (tab.createEvent || reopened.createEvent) return Boolean(tab.createEvent && reopened.createEvent);
+            if (tab.createRoutine || reopened.createRoutine) return tab.createRoutine === reopened.createRoutine;
             return sameObjectKey(tab.key, reopened.key);
           }
           if (tab.kind === "sql" && reopened.kind === "sql") {
@@ -787,6 +852,9 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           return tab.kind === "ai-canvas";
         });
         if (duplicate) {
+          if (reopened.kind === "sql" && duplicate.kind === "sql" && duplicate.sessionId !== reopened.sessionId) {
+            forgetClosedQuerySession(reopened.sessionId);
+          }
           commitStack(sourceId, {
             ...stack,
             activeTabId: duplicate.id,
@@ -799,6 +867,9 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           : reopened.kind === "sql"
             ? { ...reopened, dirty: false }
             : reopened;
+        if (restored.kind === "object" && restored.key.kind === "view") {
+          restored.viewEdits = viewSession(sourceId, restored.id);
+        }
         commitStack(sourceId, {
           ...stack,
           tabs: [...stack.tabs, restored],
@@ -846,6 +917,10 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
       },
     };
   });
+  // Zustand holds its initial state for the store lifetime. Hydrate afterwards so
+  // closed tabs' mutable sessions (including editor history) are collectible.
+  store.setState({ stacksBySource: readPersistedStacks(viewSession) });
+  return store;
 }
 
 export function useDatabaseWorkbenchStore<T>(

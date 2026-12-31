@@ -4,6 +4,34 @@ import type { QueryExecutionResult } from "../../platform";
 import { QueryResultGrid } from "./QueryResultGrid";
 
 describe("QueryResultGrid", () => {
+  it("pages heavy SQL rows without truncating values, row numbers or cross-page selections", () => {
+    const text = "x".repeat(12_000);
+    const rows: QueryExecutionResult["rows"] = Array.from({ length: 54 }, (_, i) =>
+      [{ kind: "text", value: text + i, truncated: false }]);
+    const result = { queryId: "heavy", columns: [{ name: "v", databaseType: "text" }], rows,
+      rowCount: rows.length, durationMs: 1, truncated: false, notices: [] };
+    const view = render(<QueryResultGrid result={result} />);
+    const visible = () => view.container.querySelectorAll("tbody tr");
+    expect(visible()).toHaveLength(25);
+    expect(visible()[0].querySelector("td")).toHaveTextContent(text + 0);
+    fireEvent.click(visible()[0].querySelector("td")!);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(visible()[0].querySelector("td")?.title).toBe(text + 25);
+    expect(visible()[0]).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(visible()[0], { key: "End" });
+    expect(visible()[24]).toHaveFocus();
+    fireEvent.click(visible()[0], { ctrlKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(visible()).toHaveLength(4);
+    expect(visible()[3].querySelector("td")?.title).toBe(text + 53);
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    expect(visible()[0]).toHaveAttribute("aria-selected", "true");
+    view.rerender(<QueryResultGrid result={result} tablePage={{ rowOffset: 0 }}
+      columnSort={{ onChange: vi.fn() }} />);
+    expect(visible()).toHaveLength(54);
+    expect(screen.queryByRole("button", { name: "Next" })).toBeNull();
+  });
+
   it("defers JSON detection until the row is visible and leaves nested button keys alone", () => {
     const read = vi.fn(() => '{"page":2}');
     const rows: QueryExecutionResult["rows"] = Array.from({ length: 200 }, () => [{ kind: "null" }]);

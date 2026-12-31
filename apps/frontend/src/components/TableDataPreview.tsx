@@ -31,8 +31,9 @@ import { TableDataFooter } from "./TableDataFooter";
 import { TableDataSplit } from "./TableDataSplit";
 import { IconButton } from "./IconButton";
 import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
+import { NetworkSaveReviewStatements } from "./database/NetworkSaveReviewStatements";
 import { NetworkTableEditDialog } from "./database/NetworkTableEditDialog";
-import { createTableEditSession, useTableEdits, type TableEditSession, type TableEditScope } from "./database/table-edit-session";
+import { createTableEditSession, useTableEdits, type NetworkSaveReview, type TableEditSession, type TableEditScope } from "./database/table-edit-session";
 import { TableTargetChanged } from "./database/TableTargetChanged";
 import {
   assessNetworkTableEditability,
@@ -52,6 +53,7 @@ import {
   networkRowDraftId,
   networkValuesEqual,
   queryCellToNetworkValue,
+  reviewRowKey,
   rowHasTruncatedCells,
   type NetworkRowDraft,
   type NetworkTableEditDisabledReason,
@@ -127,6 +129,8 @@ interface TableDataPreviewProps {
   snapshot: DatabaseSnapshot;
   table: TableDefinition | ViewDefinition;
   onShowDefinition?: () => void;
+  onOpenWriteAudit?: (operationId: string) => void;
+  hasDefinitionDraft?: boolean;
   onShowDdl?: () => void;
   onOpenCode?: (key: import("../platform").ObjectKey) => void;
   connectionRevision?: string;
@@ -155,7 +159,7 @@ export function TableDataPreview(props: TableDataPreviewProps) {
 }
 
 function TableDataEditor({
-  platform, snapshot, table, onShowDefinition, onShowDdl, onOpenCode, onCompleteTableRead,
+  platform, snapshot, table, onShowDefinition, hasDefinitionDraft, onOpenWriteAudit, onShowDdl, onOpenCode, onCompleteTableRead,
   editTarget, runtimeKind, historyPreview, onDirtyChange, panelWidth, onPanelWidthChange, editSession, scope,
 }: TableDataPreviewProps & { editSession: TableEditSession; scope: TableEditScope }) {
   const { t } = useI18n();
@@ -281,42 +285,53 @@ function TableDataEditor({
   const showPager = Boolean(pagedTable);
   const sql = shownPage?.sql;
 
+  // A read-only lock removes permission to edit, but it must not erase the
+  // row key needed to verify a previous write on this same connection.
   const editability = useMemo(
     () => assessNetworkTableEditability({
       runtimeKind: runtimeKind ?? (editTarget ? "desktop" : "web"),
       historyPreview,
-      readOnlyLock: editTarget?.readOnlyLock ?? false,
       databaseType,
       table,
       verifiedUniqueKeys: shownPage?.verifiedUniqueKeys,
     }),
     [databaseType, editTarget, historyPreview, runtimeKind, shownPage?.verifiedUniqueKeys, table],
   );
-  const canEdit = Boolean(
+  const editableTarget = Boolean(
     editTarget
+    && !editTarget.readOnlyLock
     && editability.editable
     && (databaseType === "postgreSql" || databaseType === "mySql"),
   );
   const showExplicitReadOnlyReason = Boolean(
-    !canEdit && (editTarget || runtimeKind !== undefined || !("columns" in table)),
+    !editableTarget && (editTarget || runtimeKind !== undefined || !("columns" in table)),
   );
 
   // Original cells are positional. Only a real SELECT result can establish the
   // layout, since a snapshot can stay unchanged across a live schema change.
   const resultColumns = currentPage?.data.columns;
   const layout = useMemo(() => {
-    if (!resultColumns || (!editability.editable && editability.reason === "readOnlyLock")) return undefined;
+    if (!resultColumns) return undefined;
     return JSON.stringify([
       resultColumns.map((column) => [column.name, column.databaseType]),
       columns?.map((column) => [column.name, column.typeSchema, column.typeName, column.formattedType, column.nullable, column.generated]),
       editability.editable ? editability.keyColumns : [],
     ]);
   }, [resultColumns, columns, editability]);
-  const { edits, update, blocked, retained, saving, discardBlocked } = useTableEdits(editSession, { ...scope, layout });
+  const { edits, update, blocked, retained, saving, saveReview, discardBlocked } = useTableEdits(editSession, { ...scope, layout });
+  const [verification, setVerification] = useState<{ review: NetworkSaveReview; ready: boolean }>();
+  // A changed layout hides the review. Returning to it requires a fresh read,
+  // even if the previous request was still in flight when the layout changed.
+  if (verification && verification.review !== saveReview) setVerification(undefined);
+  const reviewOperationId = saveReview?.operationId;
+  const canEdit = editableTarget && !saveReview;
+  const readyToReconcile = Boolean(verification?.ready && verification.review === saveReview && layout && preview.isSuccess && !preview.isFetching);
   const { drafts, discardedDrafts, saveError } = edits;
-  const [cachedLayout, setCachedLayout] = useState(layout);
-  if (cachedLayout !== layout) {
-    setCachedLayout(layout);
+  // Never revive a pending edit or confirmation after a lock/unlock round trip.
+  const editableLayout = editableTarget ? layout : undefined;
+  const [cachedLayout, setCachedLayout] = useState(editableLayout);
+  if (cachedLayout !== editableLayout) {
+    setCachedLayout(editableLayout);
     setFullRowCache(new Map());
     setChangedRows(new Set());
     setFullRowError(undefined);
@@ -329,7 +344,7 @@ function TableDataEditor({
   useLayoutEffect(() => () => {
     fullRowRequest.current += 1;
     previewRequest.current += 1;
-  }, [layout]);
+  }, [editableLayout]);
 
   useLayoutEffect(() => {
     onDirtyChange?.(retained);
@@ -469,7 +484,7 @@ function TableDataEditor({
   const pendingCount = counts.total;
   const atLimit = pendingCount >= CHANGE_LIMIT;
   const queryBusy = saving || previewing;
-  const busy = Boolean(blocked) || queryBusy || !layout || preview.isFetching || preview.isError;
+  const busy = Boolean(blocked || saveReview) || queryBusy || !layout || preview.isFetching || preview.isError;
 
   const activeRow = useMemo(() => {
     if (selectedRowId) {
@@ -684,6 +699,7 @@ function TableDataEditor({
         sourceId,
         schema,
         table: name,
+        profileUpdatedAt: editTarget?.profileUpdatedAt,
         key: row.key,
       });
       if (request !== fullRowRequest.current) return;
@@ -726,7 +742,7 @@ function TableDataEditor({
     if (!canEdit || !editTarget || !editability.editable || pendingCount === 0 || pendingCount > CHANGE_LIMIT || busy) return;
     if (databaseType !== "postgreSql" && databaseType !== "mySql") return;
     const owner = editSession.getState().owner;
-    if (owner?.key !== scope.key || owner.layout !== layout) return;
+    if (editSession.getState().saveReview || owner?.key !== scope.key || owner.layout !== layout) return;
     cancelFullRowRequest();
     const request = ++previewRequest.current;
     setPreviewing(true);
@@ -759,7 +775,7 @@ function TableDataEditor({
 
   async function handleConfirmSave() {
     const state = editSession.getState();
-    if (!activePreviewDialog || busy || state.saving || state.owner?.key !== scope.key || state.owner.layout !== layout) return;
+    if (!activePreviewDialog || busy || state.saving || state.saveReview || state.owner?.key !== scope.key || state.owner.layout !== layout) return;
     update({ saving: true, saveError: undefined });
     try {
       const result = await platform.saveNetworkTableChanges(activePreviewDialog.input);
@@ -775,8 +791,41 @@ function TableDataEditor({
       });
       void queryClient.invalidateQueries({ queryKey: ["table-data-preview", sourceId, scope.key] });
     } catch (error) {
-      update({ saving: false, saveError: errorMessage(error) });
+      if (error && typeof error === "object" && "kind" in error
+        && (error.kind === "outcomeUnknown" || error.kind === "partialWritePossible")) {
+        // Keep the draft in the tab, but remove its overlay so the user can compare real rows.
+        setPreviewDialog(undefined);
+        setDrawerOpen(false);
+        setSelectedRowId(undefined);
+        setFullRowCache(new Map());
+        setChangedRows(new Set());
+        const { input } = activePreviewDialog;
+        update({ saving: false, saveReview: {
+          kind: error.kind,
+          operationId: "operationId" in error && typeof error.operationId === "string" ? error.operationId.trim() : undefined,
+          statements: activePreviewDialog.preview.statements,
+          keys: input.changes.map((change) => reviewRowKey(change, input.keyColumns)),
+        } });
+        return;
+      }
+      const message = error && typeof error === "object" && "message" in error && typeof error.message === "string"
+        ? error.message : errorMessage(error);
+      const rolledBack = error && typeof error === "object" && "kind" in error && error.kind === "rolledBack";
+      update({ saving: false, saveError: rolledBack ? t("networkReview.rolledBack", { message }) : message });
     }
+  }
+
+  async function refreshForReview() {
+    if (!saveReview || preview.isFetching) return;
+    const pending = { review: saveReview, ready: false };
+    setVerification(pending);
+    const refreshed = await preview.refetch();
+    setVerification((current) => current === pending ? { review: saveReview, ready: refreshed.isSuccess } : current);
+  }
+
+  function finishReview(clearDraft: boolean) {
+    if (!readyToReconcile || editSession.getState().saveReview !== saveReview) return;
+    update({ saveReview: undefined, ...(clearDraft && { drafts: new Map(), discardedDrafts: undefined }) });
   }
 
   function toggleFieldExpand(columnName: string) {
@@ -1222,7 +1271,8 @@ function TableDataEditor({
             }}><option value="">{t("business.columnsDetail")}</option>
               {table.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}
             </select>}
-            {onShowDefinition && <button type="button" onClick={onShowDefinition}>{t("document.definition")}</button>}
+            {onShowDefinition && <button type="button" onClick={onShowDefinition}>{t(hasDefinitionDraft ? "viewDesigner.returnToDraft"
+              : editTarget && !editTarget.readOnlyLock ? "businessMeta.definition" : "document.definition")}</button>}
             <button type="button" aria-expanded={filterOpen} aria-controls={filterId} data-filter-active={Boolean(filter)}
               onClick={() => setFilterOpen(!filterOpen)}>
               {filter ? t("tableData.filterCount", { value0: filter.rules.length }) : t("tableData.filters")}
@@ -1234,6 +1284,23 @@ function TableDataEditor({
 
       {blocked && <TableTargetChanged previous={blocked.label} layoutChanged={blocked.key === scope.key}
         saving={saving} onDiscard={discardBlocked} />}
+      {saveReview && <section className="network-table-review">
+        <div className="network-table-edit-banner" data-tone="danger" role="alert">
+          <strong>{t(saveReview.kind === "outcomeUnknown" ? "networkReview.unknown" : "networkReview.partial")}</strong>
+          <span>{t(readyToReconcile ? "networkReview.check" : "networkReview.refreshHint")}</span>
+        </div>
+        <div className="network-table-review-actions">
+          <button type="button" className={readyToReconcile ? undefined : "ds-primary"}
+            disabled={preview.isFetching} onClick={() => void refreshForReview()}>{t("networkReview.refresh")}</button>
+          {reviewOperationId && onOpenWriteAudit &&
+            <button type="button" onClick={() => onOpenWriteAudit(reviewOperationId)}>{t("databaseAudit.title")}</button>}
+          <button type="button" disabled={!readyToReconcile} onClick={() => finishReview(false)}>{t("networkReview.resume")}</button>
+          <button type="button" disabled={!readyToReconcile} onClick={() => finishReview(true)}>{t("networkReview.clear")}</button>
+        </div>
+        <NetworkSaveReviewStatements key={preview.isFetching ? "refreshing" : `${preview.dataUpdatedAt}:${preview.errorUpdatedAt}`}
+          review={saveReview} disabled={!layout || preview.isFetching}
+          readRow={(key) => platform.fetchNetworkTableRow({ sourceId, schema, table: name, key, profileUpdatedAt: editTarget?.profileUpdatedAt })} />
+      </section>}
       {saveError && !activePreviewDialog && <p role="alert">{t("tableData.saveFailed")} {saveError}</p>}
       {editTarget?.readOnlyLock ? (
         <p role="status" className="table-data-readonly-lock-note">
@@ -1279,6 +1346,7 @@ function TableDataEditor({
           onWidthChange={handlePanelWidthChange}
         >
           {displayedResult ? <QueryResultGrid
+            key={saveReview ? "review" : "preview"}
             result={displayedResult}
             platform={platform}
             dialect={databaseType}

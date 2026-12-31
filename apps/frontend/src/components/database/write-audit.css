@@ -1,0 +1,46 @@
+.db-workbench-dialog.db-audit {
+  width: min(640px, calc(var(--ds-viewport-width) - var(--ds-space-6)));
+  overflow-wrap: anywhere;
+  font-size: var(--ds-text-control);
+}
+
+.db-audit :is(header, .db-audit-source, .db-audit-tools, .db-audit-line) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2) var(--ds-space-3);
+}
+
+.db-audit :is(header, .db-audit-source, .db-audit-tools) {
+  justify-content: space-between;
+}
+
+.db-audit :is(header, .db-audit-tools) svg {
+  width: 14px;
+  height: 14px;
+}
+
+.db-audit .db-audit-records {
+  min-height: 72px;
+  overflow: auto;
+  padding: 0;
+  margin: 0;
+  border-block: 1px solid var(--ds-separator);
+  list-style: none;
+}
+
+.db-audit-records li {
+  display: grid;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-3) var(--ds-space-1);
+}
+
+.db-audit-records li + li { border-top: 1px solid var(--ds-separator); }
+.db-audit-records time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.db-audit :is(.db-audit-line, .db-audit-note, .db-audit-tools, code) {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+.db-audit .db-audit-line strong { color: var(--ds-text); font-size: var(--ds-text-control); }
+.db-audit [data-outcome="succeeded"] { color: var(--ds-positive); }
+.db-audit :is([data-outcome="failed"], [data-outcome="unknown"], [data-outcome="partial"], [role="alert"]) { color: var(--ds-danger); }

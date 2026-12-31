@@ -11,8 +11,15 @@ export function CapabilitiesMatrix({ runtime, database }: { runtime?: RuntimeInf
   const [status, setStatus] = useState<CapabilityStatus | "">("");
   const [selected, setSelected] = useState<CapabilityId>("read-only-query");
   const current = currentCapabilityTarget(runtime?.kind, database?.databaseType);
-  const definitions = capabilityDefinitions.filter((definition) =>
-    (runtime?.distribution !== "macAppStore" || definition.id !== "cloud-publish") &&
+  const available = runtime?.distribution === "macAppStore"
+    ? capabilityDefinitions.filter((definition) => definition.id !== "cloud-publish").map((definition) =>
+      definition.id === "data-export" ? {
+        ...definition, targets: { ...definition.targets, "desktop-postgres": {
+          ...definition.targets["desktop-postgres"], status: "partial" as const,
+        } },
+      } : definition)
+    : capabilityDefinitions;
+  const definitions = available.filter((definition) =>
     (!status || capabilityTargets.some((target) => definition.targets[target.id].status === status))
     && [definition.name, definition.category, t(capabilityMessages[definition.id].name), t(capabilityMessages[definition.id].category), ...capabilityTargets.map((target) => t(capabilityMessages[definition.id].targets[target.id])), ...capabilityTargets.map((target) => definition.targets[target.id].scope)].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const detail = definitions.find((definition) => definition.id === selected) ?? definitions[0];
@@ -27,7 +34,7 @@ export function CapabilitiesMatrix({ runtime, database }: { runtime?: RuntimeInf
         <label data-setting-key="capabilities.searchCapabilities" tabIndex={-1}>{t("capabilities.searchCapabilities")}<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
         <label>{t("capabilities.status")}<select className="ds-select" value={status} onChange={(event) => setStatus(event.target.value as CapabilityStatus | "")}><option value="">{t("capabilities.allStatuses")}</option>{Object.entries(capabilityStatusMessages).map(([value, key]) => <option key={value} value={value}>{t(key)}</option>)}</select></label>
       </div>
-      <p className="capabilities-results" role="status">{definitions.length} {t("capabilities.of")}{" "}{capabilityDefinitions.length} {t("capabilities.capabilitiesStatusFilterMatchesAnyOfTheFour")}</p>
+      <p className="capabilities-results" role="status">{t("capabilities.count", { count: definitions.length, total: available.length })}</p>
     </div>
     {definitions.length ? <>
       <div className="capabilities-table-scroll" role="region" aria-label={t("capabilities.scrollableCapabilityComparison")} tabIndex={0}>

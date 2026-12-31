@@ -120,3 +120,41 @@ describe("SQL draft restart preservation", () => {
     expect(state.loadQuerySession(otherTab).draft).toBe("SELECT 'b-tab';");
   });
 });
+
+describe("query session row references", () => {
+  afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); });
+
+  it("keeps the write receipt when RETURNING rows are released", async () => {
+    const state = await import("./query-state");
+    const key = "write";
+    const result = {
+      queryId: "write:0", columns: [{ name: "value", databaseType: "text" }],
+      rows: [[{ kind: "text" as const, value: "sensitive row", truncated: false }]],
+      rowCount: 1, truncated: false, durationMs: 1, notices: [],
+    };
+    state.saveQuerySession(key, { ...state.loadQuerySession(key), draft: "INSERT ... RETURNING id", outputSourceId: "src",
+      output: { results: [result], numbered: false },
+      writeExecution: {
+        queryId: "write", totalRowsAffected: 1, durationMs: 1, rolledBack: false, ddlRefreshed: false,
+        statements: [{ ...result, index: 0, sql: "INSERT ...", riskLevel: "medium", rowsAffected: 1 }],
+      },
+    });
+    const cached = state.loadQuerySession(key);
+    expect(JSON.stringify(cached)).not.toContain("sensitive row");
+    expect(cached.writeExecution?.statements[0]).toMatchObject({ rowCount: 1, rows: [] });
+    expect(state.openQuerySession(key, "src")).toMatchObject({
+      output: { results: [undefined] }, writeExecution: { totalRowsAffected: 1 }, draft: "INSERT ... RETURNING id",
+    });
+    state.clearQuerySessions();
+  });
+
+  it("keeps the in-memory draft when a closed session ages out and the disk write fails", async () => {
+    const state = await import("./query-state");
+    const key = "unsaved";
+    vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new DOMException("Full", "QuotaExceededError"); });
+    state.stageQuerySession(key, { ...state.loadQuerySession(key), draft: "SELECT 42" });
+    state.forgetClosedQuerySession(key);
+    expect(state.loadQuerySession(key).draft).toBe("SELECT 42");
+    state.clearQuerySessions();
+  });
+});

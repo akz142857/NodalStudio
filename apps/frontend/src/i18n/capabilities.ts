@@ -194,6 +194,18 @@ export const capabilityMessages = {
       "web-mysql": "capabilities.controlledWriteSql.web.scope"
     }
   },
+  "data-export": {
+    "name": "capabilities.dataExport.name",
+    "category": "capabilities.databaseConnection.category",
+    "targets": {
+      "desktop-sqlite": "capabilities.dataExport.desktop",
+      "web-sqlite": "capabilities.dataExport.web",
+      "desktop-postgres": "capabilities.dataExport.postgres",
+      "desktop-mysql": "capabilities.dataExport.desktop",
+      "web-postgres": "capabilities.dataExport.web",
+      "web-mysql": "capabilities.dataExport.web"
+    }
+  },
   "database-workbench": {
     "name": "capabilities.databaseWorkbench.name",
     "category": "capabilities.databaseConnection.category",

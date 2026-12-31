@@ -76,12 +76,56 @@ pub(crate) struct WriteSqlExecutionResult {
     pub refresh_error: Option<String>,
 }
 
+/// The execution task owns the registration, even after its IPC caller leaves.
+#[must_use = "keep the registration until the query worker finishes"]
+pub(crate) struct ActiveQueryRegistration {
+    registry: Arc<Mutex<HashMap<Uuid, ActiveQueryEntry>>>,
+    runtime: tokio::runtime::Handle,
+    id: Uuid,
+    finished: bool,
+}
+
+impl ActiveQueryRegistration {
+    fn new(state: &AppState, id: Uuid) -> Self {
+        Self {
+            registry: Arc::clone(&state.active_queries),
+            runtime: tokio::runtime::Handle::current(),
+            id,
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn finish(mut self) {
+        self.registry.lock().await.remove(&self.id);
+        self.finished = true;
+    }
+}
+
+impl Drop for ActiveQueryRegistration {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Panic or task abort. Never block the executor while unwinding.
+        // Until removal, registration rejects reuse of this ID.
+        if let Ok(mut active) = self.registry.try_lock() {
+            active.remove(&self.id);
+        } else {
+            let registry = Arc::clone(&self.registry);
+            let id = self.id;
+            self.runtime.spawn(async move {
+                registry.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
 pub(crate) async fn register_active_read_query(
     state: &AppState,
     source_id: Uuid,
     query_id: Uuid,
     cancellation: CancellationToken,
-) -> Result<(), QueryError> {
+) -> Result<ActiveQueryRegistration, QueryError> {
     let mut active = state.active_queries.lock().await;
     if active.contains_key(&query_id) {
         return Err(QueryError::Validation(
@@ -97,8 +141,9 @@ pub(crate) async fn register_active_read_query(
             "Up to {MAX_CONCURRENT_READS_PER_SOURCE} concurrent read queries are allowed for this data source."
         )));
     }
+    let registration = ActiveQueryRegistration::new(state, query_id);
     active.insert(query_id, (source_id, cancellation, ActiveQueryKind::Read));
-    Ok(())
+    Ok(registration)
 }
 
 async fn register_active_write_query(
@@ -106,13 +151,14 @@ async fn register_active_write_query(
     source_id: Uuid,
     query_id: Uuid,
     cancellation: CancellationToken,
-) -> Result<(), String> {
+) -> Result<ActiveQueryRegistration, String> {
     let mut active = state.active_queries.lock().await;
     if active.contains_key(&query_id) {
         return Err("A query with this identifier is already running.".to_owned());
     }
+    let registration = ActiveQueryRegistration::new(state, query_id);
     active.insert(query_id, (source_id, cancellation, ActiveQueryKind::Write));
-    Ok(())
+    Ok(registration)
 }
 
 #[tauri::command]
@@ -206,9 +252,10 @@ async fn run_readonly_query_with_handoff(
             .await
             .is_ok_and(|settings| settings.advanced.postgres_batch_read_setup_enabled());
     let cancellation = CancellationToken::new();
-    register_active_read_query(state, input.source_id, query_id, cancellation.clone())
-        .await
-        .map_err(|error| query_command_error(query_id, error))?;
+    let registration =
+        register_active_read_query(state, input.source_id, query_id, cancellation.clone())
+            .await
+            .map_err(|error| query_command_error(query_id, error))?;
     let _cancel_on_drop = cancellation.clone().drop_guard();
     if let Some(channel) = on_registered {
         let _ = channel.send(());
@@ -225,7 +272,7 @@ async fn run_readonly_query_with_handoff(
             batch_postgres_setup,
         )
         .await;
-        state.active_queries.lock().await.remove(&query_id);
+        registration.finish().await;
         result
     })
     .await
@@ -372,7 +419,8 @@ async fn run_write_sql(
 
     let query_id = input.query_id;
     let cancellation = CancellationToken::new();
-    register_active_write_query(state, profile.id, query_id, cancellation.clone()).await?;
+    let registration =
+        register_active_write_query(state, profile.id, query_id, cancellation.clone()).await?;
     let _cancel_on_drop = cancellation.clone().drop_guard();
     if let Some(channel) = on_registered {
         let _ = channel.send(());
@@ -391,7 +439,7 @@ async fn run_write_sql(
             admission,
         )
         .await;
-        state_owned.active_queries.lock().await.remove(&query_id);
+        registration.finish().await;
         result
     })
     .await
@@ -977,6 +1025,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panicking_owners_release_read_and_finalizing_write_registrations() {
+        let state = test_state(&[]).await;
+        let source = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        for write in [false, true] {
+            let registration = if write {
+                let slot =
+                    register_active_write_query(&state, source, id, CancellationToken::new())
+                        .await
+                        .unwrap();
+                mark_write_finalizing(&state, id).await;
+                assert!(!cancel_query_for_state(&state, id).await.unwrap());
+                slot
+            } else {
+                register_active_read_query(&state, source, id, CancellationToken::new())
+                    .await
+                    .unwrap()
+            };
+            let worker = tokio::spawn(async move {
+                let _registration = registration;
+                panic!("simulated query worker failure");
+            });
+            assert!(worker.await.unwrap_err().is_panic());
+            assert!(state.active_queries.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unpolled_worker_with_a_busy_registry_defers_cleanup_once() {
+        let state = test_state(&[]).await;
+        let source = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let registration = register_active_read_query(&state, source, id, CancellationToken::new())
+            .await
+            .unwrap();
+        let worker = registration.finish();
+        {
+            let active = state.active_queries.lock().await;
+            drop(worker);
+            assert!(active.contains_key(&id));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.active_queries.lock().await.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let replacement = register_active_read_query(&state, source, id, CancellationToken::new())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(state.active_queries.lock().await.contains_key(&id));
+        replacement.finish().await;
+        assert!(state.active_queries.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn concurrent_read_slots_allow_up_to_four_per_source_and_cancel_individually() {
         let state = test_state(&[]).await;
         let source_a = Uuid::new_v4();
@@ -986,10 +1093,11 @@ mod tests {
         for _ in 0..MAX_CONCURRENT_READS_PER_SOURCE {
             let query_id = Uuid::new_v4();
             let token = CancellationToken::new();
-            register_active_read_query(&state, source_a, query_id, token.clone())
-                .await
-                .expect("read slot within cap must succeed");
-            tokens.push((query_id, token));
+            let registration =
+                register_active_read_query(&state, source_a, query_id, token.clone())
+                    .await
+                    .expect("read slot within cap must succeed");
+            tokens.push((query_id, token, registration));
         }
 
         // 5th concurrent read on source A is rejected cleanly.
@@ -1000,14 +1108,15 @@ mod tests {
 
         // A read on source B is unaffected by source A's cap.
         let source_b_query = Uuid::new_v4();
-        register_active_read_query(&state, source_b, source_b_query, CancellationToken::new())
-            .await
-            .expect("separate source has independent read slots");
+        let _other_read =
+            register_active_read_query(&state, source_b, source_b_query, CancellationToken::new())
+                .await
+                .expect("separate source has independent read slots");
 
         // An active write on source A also does not steal from read slots or fail on read cap.
         let write_id = Uuid::new_v4();
         let write_token = CancellationToken::new();
-        register_active_write_query(&state, source_a, write_id, write_token.clone())
+        let _write = register_active_write_query(&state, source_a, write_id, write_token.clone())
             .await
             .expect("write registration must not be blocked by read slots");
 
@@ -1032,10 +1141,11 @@ mod tests {
         );
 
         // Removing finished read #1 frees a slot for a new read on source A.
-        state.active_queries.lock().await.remove(&tokens[1].0);
-        register_active_read_query(&state, source_a, Uuid::new_v4(), CancellationToken::new())
-            .await
-            .expect("slot freed after removal");
+        tokens.swap_remove(1).2.finish().await;
+        let _replacement =
+            register_active_read_query(&state, source_a, Uuid::new_v4(), CancellationToken::new())
+                .await
+                .expect("slot freed after removal");
     }
 
     #[tokio::test]

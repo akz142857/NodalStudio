@@ -29,7 +29,13 @@ export interface QuerySession {
   origin?: DraftOrigin;
   savedQuery?: Pick<SavedQuery, "id" | "name">;
   outputSourceId?: string;
-  output?: { results: QueryExecutionResult[]; numbered: boolean };
+  outputConnectionRevision?: string;
+  outputSnapshotId?: string;
+  executedAt?: string;
+  writeOperationId?: string;
+  // A missing slot is an evicted result. Keep its index so later statement
+  // numbers do not change when reopening a partially evicted batch.
+  output?: { results: (QueryExecutionResult | undefined)[]; numbered: boolean; cachedIds?: string[] };
   writeExecution?: WriteSqlExecutionResult;
   message?: string;
   activeTab: QueryTab;
@@ -40,7 +46,58 @@ export interface QuerySession {
   outcome?: "succeeded" | "failed" | "cancelled" | "timedOut";
 }
 
-const sessions = new Map<string, QuerySession>();
+// The editor owns the displayed rows while mounted. An inactive source or a
+// closed tab must not keep an independent strong reference after cache eviction.
+type StoredSession = QuerySession & {
+  cachedOutput?: { ids: string[]; numbered: boolean };
+};
+
+const sessions = new Map<string, StoredSession>();
+const unsavedDrafts = new Set<string>();
+
+export function queryOutputIds(output: QuerySession["output"]): string[] {
+  return output?.cachedIds ?? output?.results.flatMap((result, index) => result ? [`${result.queryId}:${index}`] : []) ?? [];
+}
+
+function sessionWithoutRows(session: QuerySession): StoredSession {
+  const { output, writeExecution } = session;
+  if (!output && !writeExecution) return session;
+  return {
+    ...session,
+    output: undefined,
+    ...(output && { cachedOutput: { ids: queryOutputIds(output), numbered: output.numbered } }),
+    // RETURNING rows are also referenced by the write receipt. Preserve counts
+    // and notices for the summary, without retaining rows or the DDL snapshot.
+    writeExecution: writeExecution && {
+      ...writeExecution,
+      refreshedCapture: undefined,
+      statements: writeExecution.statements.map((statement) => ({
+        ...statement, rowCount: statement.rowCount ?? statement.rows.length, rows: [],
+      })),
+    },
+  };
+}
+
+/** Rehydrate only when an editor opens. Metadata reads must never pin result rows. */
+export function openQuerySession(workspace: string, sourceId: string): QuerySession {
+  const { cachedOutput, ...session }: StoredSession = loadQuerySession(workspace);
+  if (!cachedOutput || session.outputSourceId !== sourceId) return session;
+  return { ...session, output: cachedQueryOutput(sourceId, cachedOutput.ids, cachedOutput.numbered) };
+}
+
+// Resolve rows only when the batch completes. In-flight statements must not
+// keep an independent array of large results that have already been released.
+export function cachedQueryOutput(sourceId: string, ids: string[], numbered: boolean) {
+  const results = ids.map((id) => queryResultStore.get(sourceId, id)?.result);
+  return { results, numbered, cachedIds: ids };
+}
+
+/** Once a tab falls out of the reopen list, its persisted draft is sufficient. */
+export function forgetClosedQuerySession(workspace: string) {
+  flushQueryDraft(workspace);
+  if (!unsavedDrafts.has(workspace)) sessions.delete(workspace);
+}
+
 const pendingDraftWrites = new Map<string, ReturnType<typeof setTimeout>>();
 // A failed WebView cleanup can leave pre-reset drafts readable. New edits
 // remain available from sessions until the next startup.
@@ -119,9 +176,11 @@ function persistQueryDraft(sourceId: string, session: QuerySession): boolean {
       workspaceStorage.removeItem(draftKey(sourceId));
       deleteWorkspaceRecordInBackground("query_draft", sourceId, "draft");
     }
+    unsavedDrafts.delete(sourceId);
     setUpdateBlocker(`query-draft:${sourceId}`, undefined);
     return true;
   } catch {
+    unsavedDrafts.add(sourceId);
     setUpdateBlocker(`query-draft:${sourceId}`, "save your SQL draft locally (open Query and edit it to retry, or copy and clear it)");
     return false;
   }
@@ -141,7 +200,7 @@ export function flushQueryDraft(workspace: string) {
 
 export function stageQuerySession(workspace: string, session: QuerySession) {
   const previous = sessions.get(workspace) ?? loadQuerySession(workspace);
-  sessions.set(workspace, session);
+  sessions.set(workspace, sessionWithoutRows(session));
   if (previous.draft === session.draft && previous.previousDraft === session.previousDraft
     && previous.savedQuery === session.savedQuery && previous.origin === session.origin) return;
   cancelDraftWrite(workspace);
@@ -151,7 +210,7 @@ export function stageQuerySession(workspace: string, session: QuerySession) {
 
 export function saveQuerySession(sourceId: string, session: QuerySession): boolean {
   cancelDraftWrite(sourceId);
-  sessions.set(sourceId, session);
+  sessions.set(sourceId, sessionWithoutRows(session));
   return persistQueryDraft(sourceId, session);
 }
 
@@ -188,6 +247,7 @@ export function clearQuerySessionsForSource(sourceId: string): void {
     if (matchesSource(workspace)) {
       cancelDraftWrite(workspace);
       setUpdateBlocker(`query-draft:${workspace}`, undefined);
+      unsavedDrafts.delete(workspace);
       sessions.delete(workspace);
     }
   }
@@ -200,6 +260,7 @@ function clearSessionMemory() {
   for (const workspace of pendingDraftWrites.keys()) cancelDraftWrite(workspace);
   for (const workspace of sessions.keys()) setUpdateBlocker(`query-draft:${workspace}`, undefined);
   sessions.clear();
+  unsavedDrafts.clear();
   restoreStoredDrafts = true;
   queryAgentStore.clearAll();
   queryResultStore.clearAll();

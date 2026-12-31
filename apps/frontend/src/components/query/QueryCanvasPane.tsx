@@ -82,10 +82,11 @@ function CanvasBody({
 
   // Pin currently viewed canvas result(s) so LRU/FIFO eviction never drops the active artifact.
   useEffect(() => {
-    const ids = turn?.resultRefs.map((r) => r.resultId) ?? [];
-    queryResultStore.pinResults("ai-canvas-active", ids);
-    return () => { queryResultStore.unpinOwner("ai-canvas-active"); };
-  }, [turn?.resultRefs]);
+    const owner = `ai-canvas-active:${snapshot.sourceId}`;
+    const ids = turn?.resultRefs.filter((ref) => ref.sourceId === snapshot.sourceId).map((ref) => ref.resultId) ?? [];
+    queryResultStore.pinResults(owner, ids, snapshot.sourceId);
+    return () => { queryResultStore.unpinOwner(owner); };
+  }, [snapshot.sourceId, turn?.resultRefs]);
 
   if (!turn) {
     return (
@@ -121,7 +122,7 @@ function CanvasBody({
 
   const safeResultIndex = turn.resultRefs.length ? Math.min(activeResultIndex, turn.resultRefs.length - 1) : 0;
   const activeResultRef = turn.resultRefs[safeResultIndex];
-  const activeStoredResult = activeResultRef ? queryResultStore.get(snapshot.sourceId, activeResultRef.resultId) : undefined;
+  const activeStoredResult = activeResultRef ? queryResultStore.get(snapshot.sourceId, activeResultRef) : undefined;
   const draftDisabled = !canDraftSql || !configured || !latest || isStaleSnapshot || turn.semanticBinding !== semanticBinding
     || !turn.draftContext || Boolean(validateDraftContext(snapshot, semantics, settings, turn.draftContext, domainId, bt));
 

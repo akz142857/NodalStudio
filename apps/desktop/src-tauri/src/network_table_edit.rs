@@ -38,6 +38,7 @@ const NETWORK_EDIT_ONLY_MESSAGE: &str =
 #[serde(rename_all = "camelCase")]
 pub struct FetchNetworkTableRowInput {
     pub source_id: Uuid,
+    pub profile_updated_at: Option<DateTime<Utc>>,
     pub schema: String,
     pub table: String,
     pub key: Vec<NetworkKeyPredicate>,
@@ -154,15 +155,72 @@ pub async fn preview_network_table_changes(
     preview_changes(&state, input).await
 }
 
+// A failed request and an unconfirmed commit require different recovery actions.
+// Keep the distinction over IPC without parsing database or driver messages.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum NetworkTableSaveErrorKind {
+    Failed,
+    RolledBack,
+    OutcomeUnknown,
+    PartialWritePossible,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkTableSaveError {
+    kind: NetworkTableSaveErrorKind,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<Uuid>,
+}
+
+impl NetworkTableSaveError {
+    fn with_operation_id(mut self, id: Uuid) -> Self {
+        self.operation_id = Some(id);
+        self
+    }
+}
+
+impl From<String> for NetworkTableSaveError {
+    fn from(message: String) -> Self {
+        Self {
+            kind: NetworkTableSaveErrorKind::Failed,
+            message,
+            operation_id: None,
+        }
+    }
+}
+
+impl From<TableMutationError> for NetworkTableSaveError {
+    fn from(error: TableMutationError) -> Self {
+        let kind = match error {
+            TableMutationError::ConcurrencyConflict | TableMutationError::Timeout => {
+                NetworkTableSaveErrorKind::RolledBack
+            }
+            TableMutationError::OutcomeUnknown => NetworkTableSaveErrorKind::OutcomeUnknown,
+            TableMutationError::PartialWritePossible(_) => {
+                NetworkTableSaveErrorKind::PartialWritePossible
+            }
+            _ => NetworkTableSaveErrorKind::Failed,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+            operation_id: None,
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn save_network_table_changes(
     input: NetworkTableChangesInput,
     state: State<'_, AppState>,
-) -> Result<SaveNetworkTableChangesResult, String> {
+) -> Result<SaveNetworkTableChangesResult, NetworkTableSaveError> {
     let state = state.inner().clone();
     tokio::spawn(async move { save_changes(&state, input).await })
         .await
-        .map_err(|_| "Unable to complete the table row save operation.".to_owned())?
+        .map_err(|_| NetworkTableSaveError::from(TableMutationError::OutcomeUnknown))?
 }
 
 async fn fetch_row(
@@ -175,6 +233,14 @@ async fn fetch_row(
         .await
         .map_err(safe_store_error)?
         .ok_or_else(|| "The selected data source no longer exists.".to_owned())?;
+    if input
+        .profile_updated_at
+        .is_some_and(|revision| profile.updated_at != revision)
+    {
+        return Err(
+            "The connection changed. Reopen the original connection to verify the rows.".into(),
+        );
+    }
     let dialect = dialect_for_database_type(profile.database_type)?;
     ensure_database_scoped_profile(&profile)?;
     let target_db = (dialect == SqlDialectKind::MySql).then_some(profile.database.as_str());
@@ -239,7 +305,7 @@ async fn preview_changes(
 async fn save_changes(
     state: &AppState,
     input: NetworkTableChangesInput,
-) -> Result<SaveNetworkTableChangesResult, String> {
+) -> Result<SaveNetworkTableChangesResult, NetworkTableSaveError> {
     let _ = dialect_for_database_type(input.database_type)?;
     let write_gate = source_write_gate(state, input.source_id).await;
     let _write_permit = write_gate.try_acquire_owned().map_err(|_| {
@@ -282,8 +348,11 @@ async fn save_changes(
                 duration_ms,
                 &outcome,
             );
+            let operation_id = entry.id;
             record_write_audit(state, entry).await;
-            return Err(error.public_message());
+            return Err(
+                NetworkTableSaveError::from(error.public_message()).with_operation_id(operation_id)
+            );
         }
     };
 
@@ -325,9 +394,10 @@ async fn save_changes(
         duration_ms,
         &outcome,
     );
+    let operation_id = audit_entry.id;
     record_write_audit(state, audit_entry).await;
 
-    outcome.map_err(|error| error.to_string())
+    outcome.map_err(|error| NetworkTableSaveError::from(error).with_operation_id(operation_id))
 }
 
 #[cfg(test)]
@@ -468,6 +538,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_save_errors_preserve_recovery_kind_over_ipc() {
+        for (error, kind) in [
+            (TableMutationError::OutcomeUnknown, "outcomeUnknown"),
+            (
+                TableMutationError::PartialWritePossible("check rows".into()),
+                "partialWritePossible",
+            ),
+            (TableMutationError::ConcurrencyConflict, "rolledBack"),
+            (TableMutationError::Timeout, "rolledBack"),
+            (
+                TableMutationError::NonTransactionalTable {
+                    engine: "test".into(),
+                },
+                "failed",
+            ),
+        ] {
+            let message = error.to_string();
+            let error = NetworkTableSaveError::from(error);
+            assert!(
+                serde_json::to_value(&error)
+                    .unwrap()
+                    .get("operationId")
+                    .is_none()
+            );
+            let operation_id = Uuid::new_v4();
+            let serialized = serde_json::to_value(error.with_operation_id(operation_id)).unwrap();
+            assert_eq!(serialized["kind"], kind);
+            assert_eq!(serialized["message"], message);
+            assert_eq!(serialized["operationId"], operation_id.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn row_verification_rejects_a_reconfigured_connection_before_reading() {
+        let pg = sample_profile(DatabaseType::PostgreSql, false);
+        let state = test_state(Some(&pg)).await;
+        let error = fetch_row(
+            &state,
+            FetchNetworkTableRowInput {
+                source_id: pg.id,
+                profile_updated_at: Some(pg.updated_at - chrono::Duration::seconds(1)),
+                schema: "public".into(),
+                table: "customers".into(),
+                key: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("connection changed"));
+    }
+
     #[tokio::test]
     async fn read_only_lock_blocks_preview_and_save() {
         let locked = sample_profile(DatabaseType::PostgreSql, true);
@@ -479,7 +601,7 @@ mod tests {
             READ_ONLY_LOCK_MESSAGE
         );
         assert_eq!(
-            save_changes(&state, input).await.unwrap_err(),
+            save_changes(&state, input).await.unwrap_err().message,
             READ_ONLY_LOCK_MESSAGE
         );
     }
@@ -501,6 +623,7 @@ mod tests {
             save_changes(&state, wrong_host)
                 .await
                 .unwrap_err()
+                .message
                 .contains("connection changed")
         );
 
@@ -510,6 +633,7 @@ mod tests {
             save_changes(&state, stale_ts)
                 .await
                 .unwrap_err()
+                .message
                 .contains("connection changed")
         );
     }
@@ -536,7 +660,7 @@ mod tests {
         let err = save_changes(&state, input_for(&pg, "public", oversized))
             .await
             .unwrap_err();
-        assert!(err.contains("At most 100"));
+        assert!(err.message.contains("At most 100"));
 
         let sqlite_input = input_for(&sqlite, "main", sample_changes("secret@example.com"));
         assert_eq!(
@@ -546,7 +670,10 @@ mod tests {
             NETWORK_EDIT_ONLY_MESSAGE
         );
         assert_eq!(
-            save_changes(&state, sqlite_input).await.unwrap_err(),
+            save_changes(&state, sqlite_input)
+                .await
+                .unwrap_err()
+                .message,
             NETWORK_EDIT_ONLY_MESSAGE
         );
 
@@ -554,6 +681,7 @@ mod tests {
             &state,
             FetchNetworkTableRowInput {
                 source_id: sqlite.id,
+                profile_updated_at: None,
                 schema: "main".into(),
                 table: "customers".into(),
                 key: vec![NetworkKeyPredicate {
@@ -656,6 +784,7 @@ mod tests {
                 &state,
                 FetchNetworkTableRowInput {
                     source_id: server.id,
+                    profile_updated_at: None,
                     schema: "public".into(),
                     table: "customers".into(),
                     key: vec![NetworkKeyPredicate {
@@ -678,7 +807,7 @@ mod tests {
                 crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
             );
             assert_eq!(
-                save_changes(&state, input).await.unwrap_err(),
+                save_changes(&state, input).await.unwrap_err().message,
                 crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
             );
         }

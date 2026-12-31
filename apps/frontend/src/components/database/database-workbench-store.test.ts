@@ -1,5 +1,7 @@
+import type { ViewDraft } from "./view-edit-session";
+import { queryResultStore } from "../query/query-result-store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearQuerySessions, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "../query/query-state";
+import { clearQuerySessions, loadQuerySession, openQuerySession, queryWorkspaceKey, saveQuerySession, stageQuerySession } from "../query/query-state";
 import {
   clearDatabaseWorkbenchStorage,
   createDatabaseWorkbenchStore,
@@ -61,6 +63,111 @@ describe("database-workbench-store", () => {
     expect(reactivated.id).toBe(second.id);
     expect(store.getState().stacksBySource["src-1"].activeTabId).toBe(second.id);
     expect(store.getState().stacksBySource["src-1"].tabs).toHaveLength(2);
+  });
+
+  const viewKey = { kind: "view", schema: "public", name: "recent_orders" } as const;
+  const baseline: ViewDraft = {
+    schema: viewKey.schema, name: viewKey.name, query: "SELECT 1", materialized: false, algorithm: "UNDEFINED",
+    definer: "CURRENT_USER", securityType: "DEFINER", checkOption: "NONE", securityInvoker: false,
+    securityBarrier: false, withData: true, comment: "",
+  };
+
+  it.each(["single", "others", "right"] as const)("obeys the view lifecycle under %s close", (closeKind) => {
+    // Exercise every path through opening → editing → saving → closing → reopening.
+    for (const origin of ["preview", "restored", "create"] as const) {
+      for (const result of ["success", "failure"] as const) {
+        clearDatabaseWorkbenchStorage();
+        const source = "a";
+        let store = createDatabaseWorkbenchStore();
+        const keep = store.getState().openTableTab(source, "public", "customers", { pin: true });
+        const opened = origin === "create" ? store.getState().openNewViewTab(source, "public")
+          : store.getState().openObjectTab(source, viewKey, { showDefinition: true });
+        if (origin === "restored") store = createDatabaseWorkbenchStore();
+        const state = store.getState;
+        const stack = () => state().stacksBySource[source];
+        const current = () => stack().tabs.find((tab) => tab.id === opened.id);
+        const tab = current();
+        if (tab?.kind !== "object" || !tab.viewEdits) throw new Error("View session was not created");
+        const session = tab.viewEdits;
+        const close = (reviewed?: ViewDraft) => {
+          const options = { reviewedDrafts: reviewed && new Map([[opened.id, reviewed]]) };
+          if (closeKind === "single") state().closeTab(source, opened.id, options);
+          else if (closeKind === "others") state().closeOtherTabs(source, keep.id, options);
+          else state().closeTabsToRight(source, keep.id, options);
+        };
+        const edit = (query: string) => ({ baseline, draft: { ...baseline, query }, target: source });
+        const first = edit("SELECT 'local only'");
+        session.setState({ pending: first });
+        expect(current()).toMatchObject({ dirty: true, preview: false });
+        const beforeTyping = stack();
+        const latest = edit("SELECT 'private revision'");
+        session.setState({ pending: latest });
+        // Further keystrokes do not invalidate the workbench or re-persist metadata.
+        expect(stack()).toBe(beforeTyping);
+        state().openObjectTab("b", viewKey);
+        const other = state().stacksBySource.b;
+        state().openTableTab(source, "public", "orders");
+        state().activateTab(source, opened.id);
+        state().updateObjectTab(source, opened.id, { showDefinition: false });
+        session.setState({ executing: true });
+        const blocked = stack();
+        close(latest.draft);
+        expect(stack()).toBe(blocked);
+        session.setState({ executing: false, pending: result === "success" ? undefined : latest });
+        if (result === "failure") {
+          close();
+          close(first.draft);
+          expect(stack()).toBe(blocked);
+          expect(session.getState().pending).toBe(latest);
+        }
+        expect(current()).toMatchObject({ dirty: result === "failure", preview: false });
+        close(result === "failure" ? latest.draft : undefined);
+        expect(current()).toBeUndefined();
+        expect(stack().recentlyClosed.find((item) => item.id === opened.id)).toMatchObject({ viewEdits: undefined });
+        expect(store.getInitialState().stacksBySource[source]).toBeUndefined();
+        expect(JSON.stringify(localStorage)).not.toContain("private revision");
+        while (stack().recentlyClosed.length) state().reopenLastClosedTab(source);
+        const reopened = current();
+        if (reopened?.kind !== "object" || !reopened.viewEdits) throw new Error("View was not restored");
+        expect(reopened.viewEdits).not.toBe(session);
+        expect(reopened.viewEdits.getState().pending).toBeUndefined();
+        session.setState({ pending: undefined });
+        session.setState({ pending: first });
+        expect(current()).toMatchObject({ dirty: false, preview: false });
+        reopened.viewEdits.setState({ pending: latest });
+        expect(current()).toMatchObject({ dirty: true, preview: false });
+        expect(state().stacksBySource.b).toBe(other);
+      }
+    }
+  });
+
+  it("pins a clean executing view and only publishes genuine stack changes", () => {
+    const store = createDatabaseWorkbenchStore();
+    const state = store.getState;
+    const tab = state().openObjectTab("src", viewKey);
+    const initial = state();
+    state().openObjectTab("src", viewKey);
+    expect(state()).toBe(initial);
+    tab.viewEdits!.setState({ executing: true });
+    state().openTableTab("src", "public", "customers");
+    expect(state().stacksBySource.src.tabs).toMatchObject([
+      { id: tab.id, dirty: false, preview: false }, { preview: true },
+    ]);
+    tab.viewEdits!.setState({ executing: false });
+    state().closeTab("src", tab.id, { recordHistory: false });
+    expect(state().stacksBySource.src.tabs).toHaveLength(1);
+  });
+
+  it("distinguishes create tabs from identical object names and dedupes create tabs across locales", () => {
+    const state = createDatabaseWorkbenchStore().getState;
+    const existing = state().openObjectTab("src", { ...viewKey, name: "New View" });
+    state().closeTab("src", existing.id);
+    const create = state().openNewViewTab("src", "public");
+    expect(state().reopenLastClosedTab("src")?.id).toBe(existing.id);
+    state().closeTab("src", create.id);
+    const localized = state().openNewViewTab("src", "public", { title: "新建视图" });
+    expect(state().reopenLastClosedTab("src")?.id).toBe(localized.id);
+    expect(state().stacksBySource.src.tabs).toHaveLength(2);
   });
 
   it("dedupes saved queries by id while always opening new blank SQL tabs with unique sessionIds", () => {
@@ -265,5 +372,64 @@ describe("database-workbench-store", () => {
     store.getState().detachSavedQuery("src-hist", "q-del");
     const closedEntry = store.getState().stacksBySource["src-hist"].recentlyClosed[0];
     expect(closedEntry?.kind === "sql" && closedEntry.savedQuery).toBeUndefined();
+  });
+});
+
+describe("SQL result lifetime in the workbench", () => {
+  beforeEach(() => { clearQuerySessions(); clearDatabaseWorkbenchStorage(); });
+  afterEach(() => { clearQuerySessions(); clearDatabaseWorkbenchStorage(); });
+
+  function run(store: ReturnType<typeof createDatabaseWorkbenchStore>, id: string, sourceId = "source") {
+    const tab = store.getState().openSqlTab(sourceId, { sql: `SELECT '${id}'` });
+    const result = {
+      queryId: id, columns: [{ name: "value", databaseType: "text" }],
+      rows: [[{ kind: "text" as const, value: `row-${id}`, truncated: false }]],
+      rowCount: 1, truncated: false, durationMs: 1, notices: [],
+    };
+    queryResultStore.store({
+      resultId: `${id}:0`, queryId: id, sourceId, statementIndex: 0, snapshotId: "snapshot",
+      executedAt: "2026-12-01", origin: "manual", executedSql: "SELECT 1",
+    }, result);
+    stageQuerySession(tab.sessionId, {
+      ...loadQuerySession(tab.sessionId), outputSourceId: sourceId,
+      output: { results: [result], numbered: false }, outcome: "succeeded",
+    });
+    return tab;
+  }
+
+  it("keeps 30 open-run-close cycles within the cache budget and restores a resident output without replay", () => {
+    const store = createDatabaseWorkbenchStore();
+    const tabs = Array.from({ length: 30 }, (_, i) => {
+      const tab = run(store, String(i));
+      if (!i) queryResultStore.pinResults("canvas", ["0:0"]);
+      store.getState().closeTab("source", tab.id);
+      return tab;
+    });
+    expect(store.getState().stacksBySource.source.tabs).toHaveLength(0);
+    expect(store.getState().stacksBySource.source.recentlyClosed).toHaveLength(20);
+    expect(tabs.filter(({ sessionId }) => loadQuerySession(sessionId).output)).toHaveLength(0);
+    expect(tabs.filter((_, i) => queryResultStore.get("source", `${i}:0`)?.result)).toHaveLength(20);
+    expect(queryResultStore.get("source", "0:0")?.result).toBeDefined();
+    expect(loadQuerySession(tabs[0].sessionId).draft).toBe("SELECT '0'");
+    expect(store.getState().reopenLastClosedTab("source")?.id).toBe(tabs[29].id);
+    expect(openQuerySession(tabs[29].sessionId, "source").output?.results[0]?.queryId).toBe("29");
+    expect(openQuerySession(tabs[10].sessionId, "source")).toMatchObject({
+      output: { results: [undefined] }, draft: "SELECT '10'",
+    });
+  });
+
+  it.each(["closeOtherTabs", "closeTabsToRight"] as const)("frees outputs on %s and isolates source switches", (close) => {
+    const store = createDatabaseWorkbenchStore();
+    const keep = run(store, "keep");
+    const first = run(store, "first");
+    const second = run(store, "second");
+    const other = run(store, "elsewhere", "other");
+    store.getState()[close]("source", keep.id);
+    for (const tab of [first, second]) expect(loadQuerySession(tab.sessionId).output).toBeUndefined();
+    expect(openQuerySession(second.sessionId, "other").output).toBeUndefined();
+    queryResultStore.clearSource("source");
+    expect(store.getState().reopenLastClosedTab("source")?.id).toBe(second.id);
+    expect(openQuerySession(second.sessionId, "source").output?.results).toEqual([undefined]);
+    expect(openQuerySession(other.sessionId, "other").output?.results[0]?.queryId).toBe("elsewhere");
   });
 });

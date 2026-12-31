@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 632" width="1060" height="632" role="img" aria-labelledby="title desc">
+<title id="title">原生工作台 500 轮 SQLite 查询</title>
+<desc id="desc">每 25 轮展示 WebContent 驻留内存与单轮交互延迟的中位数。所有点均在同一页面的原始数据中提供。</desc>
+<style>
+text {font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #25374a; font-size: 14px; font-variant-numeric: tabular-nums}
+.tick {fill:#596a80;font-size:13px}
+.point {stroke:white;stroke-width:1.3px}
+.point:hover {stroke-width:4px;stroke:#e6ad43}
+</style>
+<rect width="1060" height="632" rx="16" fill="#f8fafc"/>
+<text x="38" y="46" style="font-size:23px;font-weight:650">SQLite · 原生长会话</text>
+<text x="38" y="73" class="tick">500 轮新建、运行与关闭查询 · 每 25 轮取中位数</text>
+<path d="M794 44 h30" stroke="#596a80" stroke-width="3"/><circle cx="809" cy="44" r="4" fill="#596a80"/><text x="836" y="49">优化前</text>
+<path d="M912 44 h30" stroke="#007065" stroke-width="3"/><circle cx="927" cy="44" r="4" fill="#007065"/><text x="954" y="49">最终版</text>
+<text x="38" y="114" style="font-weight:600;font-size:16px">WebContent 驻留内存（MiB）</text>
+<text x="68" y="308.0" text-anchor="end" class="tick">0</text><path d="M85 304.0 H995" stroke="#d9e2ea"/>
+<text x="68" y="266.5" text-anchor="end" class="tick">400</text><path d="M85 262.5 H995" stroke="#d9e2ea"/>
+<text x="68" y="225.0" text-anchor="end" class="tick">800</text><path d="M85 221.0 H995" stroke="#d9e2ea"/>
+<text x="68" y="183.5" text-anchor="end" class="tick">1200</text><path d="M85 179.5 H995" stroke="#d9e2ea"/>
+<text x="68" y="142.0" text-anchor="end" class="tick">1600</text><path d="M85 138.0 H995" stroke="#d9e2ea"/>
+<text x="85.0" y="325" class="tick" text-anchor="middle">25</text>
+<text x="228.7" y="325" class="tick" text-anchor="middle">100</text>
+<text x="420.3" y="325" class="tick" text-anchor="middle">200</text>
+<text x="611.8" y="325" class="tick" text-anchor="middle">300</text>
+<text x="803.4" y="325" class="tick" text-anchor="middle">400</text>
+<text x="995.0" y="325" class="tick" text-anchor="middle">500</text>
+<polyline points="85.0,277.9 132.9,270.6 180.8,267.9 228.7,263.8 276.6,257.7 324.5,251.7 372.4,243.9 420.3,235.3 468.2,225.7 516.1,214.6 563.9,203.7 611.8,195.1 659.7,186.8 707.6,186.3 755.5,186.0 803.4,245.6 851.3,234.4 899.2,187.5 947.1,178.8 995.0,171.2" fill="none" stroke="#596a80" stroke-width="3" stroke-linejoin="round"/>
+<circle class="point" cx="85.0" cy="277.9" r="4" fill="#596a80"><title>优化前 · 1–25 轮 · 251.7 MiB</title></circle>
+<circle class="point" cx="132.9" cy="270.6" r="4" fill="#596a80"><title>优化前 · 26–50 轮 · 321.6 MiB</title></circle>
+<circle class="point" cx="180.8" cy="267.9" r="4" fill="#596a80"><title>优化前 · 51–75 轮 · 347.8 MiB</title></circle>
+<circle class="point" cx="228.7" cy="263.8" r="4" fill="#596a80"><title>优化前 · 76–100 轮 · 387.5 MiB</title></circle>
+<circle class="point" cx="276.6" cy="257.7" r="4" fill="#596a80"><title>优化前 · 101–125 轮 · 446.7 MiB</title></circle>
+<circle class="point" cx="324.5" cy="251.7" r="4" fill="#596a80"><title>优化前 · 126–150 轮 · 504.5 MiB</title></circle>
+<circle class="point" cx="372.4" cy="243.9" r="4" fill="#596a80"><title>优化前 · 151–175 轮 · 579.7 MiB</title></circle>
+<circle class="point" cx="420.3" cy="235.3" r="4" fill="#596a80"><title>优化前 · 176–200 轮 · 662.5 MiB</title></circle>
+<circle class="point" cx="468.2" cy="225.7" r="4" fill="#596a80"><title>优化前 · 201–225 轮 · 755.1 MiB</title></circle>
+<circle class="point" cx="516.1" cy="214.6" r="4" fill="#596a80"><title>优化前 · 226–250 轮 · 861.5 MiB</title></circle>
+<circle class="point" cx="563.9" cy="203.7" r="4" fill="#596a80"><title>优化前 · 251–275 轮 · 966.9 MiB</title></circle>
+<circle class="point" cx="611.8" cy="195.1" r="4" fill="#596a80"><title>优化前 · 276–300 轮 · 1049.8 MiB</title></circle>
+<circle class="point" cx="659.7" cy="186.8" r="4" fill="#596a80"><title>优化前 · 301–325 轮 · 1129.8 MiB</title></circle>
+<circle class="point" cx="707.6" cy="186.3" r="4" fill="#596a80"><title>优化前 · 326–350 轮 · 1134.7 MiB</title></circle>
+<circle class="point" cx="755.5" cy="186.0" r="4" fill="#596a80"><title>优化前 · 351–375 轮 · 1137.0 MiB</title></circle>
+<circle class="point" cx="803.4" cy="245.6" r="4" fill="#596a80"><title>优化前 · 376–400 轮 · 563.3 MiB</title></circle>
+<circle class="point" cx="851.3" cy="234.4" r="4" fill="#596a80"><title>优化前 · 401–425 轮 · 671.3 MiB</title></circle>
+<circle class="point" cx="899.2" cy="187.5" r="4" fill="#596a80"><title>优化前 · 426–450 轮 · 1122.9 MiB</title></circle>
+<circle class="point" cx="947.1" cy="178.8" r="4" fill="#596a80"><title>优化前 · 451–475 轮 · 1206.4 MiB</title></circle>
+<circle class="point" cx="995.0" cy="171.2" r="4" fill="#596a80"><title>优化前 · 476–500 轮 · 1280.0 MiB</title></circle>
+<polyline points="85.0,281.5 132.9,273.5 180.8,272.1 228.7,271.2 276.6,270.8 324.5,269.6 372.4,269.1 420.3,268.6 468.2,267.8 516.1,266.9 563.9,266.6 611.8,266.2 659.7,265.7 707.6,265.0 755.5,264.5 803.4,263.9 851.3,263.2 899.2,262.7 947.1,262.3 995.0,261.7" fill="none" stroke="#007065" stroke-width="3" stroke-linejoin="round"/>
+<circle class="point" cx="85.0" cy="281.5" r="4" fill="#007065"><title>最终版 · 1–25 轮 · 217.1 MiB</title></circle>
+<circle class="point" cx="132.9" cy="273.5" r="4" fill="#007065"><title>最终版 · 26–50 轮 · 293.9 MiB</title></circle>
+<circle class="point" cx="180.8" cy="272.1" r="4" fill="#007065"><title>最终版 · 51–75 轮 · 307.7 MiB</title></circle>
+<circle class="point" cx="228.7" cy="271.2" r="4" fill="#007065"><title>最终版 · 76–100 轮 · 315.8 MiB</title></circle>
+<circle class="point" cx="276.6" cy="270.8" r="4" fill="#007065"><title>最终版 · 101–125 轮 · 319.6 MiB</title></circle>
+<circle class="point" cx="324.5" cy="269.6" r="4" fill="#007065"><title>最终版 · 126–150 轮 · 331.7 MiB</title></circle>
+<circle class="point" cx="372.4" cy="269.1" r="4" fill="#007065"><title>最终版 · 151–175 轮 · 336.5 MiB</title></circle>
+<circle class="point" cx="420.3" cy="268.6" r="4" fill="#007065"><title>最终版 · 176–200 轮 · 341.5 MiB</title></circle>
+<circle class="point" cx="468.2" cy="267.8" r="4" fill="#007065"><title>最终版 · 201–225 轮 · 349.0 MiB</title></circle>
+<circle class="point" cx="516.1" cy="266.9" r="4" fill="#007065"><title>最终版 · 226–250 轮 · 357.8 MiB</title></circle>
+<circle class="point" cx="563.9" cy="266.6" r="4" fill="#007065"><title>最终版 · 251–275 轮 · 360.6 MiB</title></circle>
+<circle class="point" cx="611.8" cy="266.2" r="4" fill="#007065"><title>最终版 · 276–300 轮 · 364.2 MiB</title></circle>
+<circle class="point" cx="659.7" cy="265.7" r="4" fill="#007065"><title>最终版 · 301–325 轮 · 369.5 MiB</title></circle>
+<circle class="point" cx="707.6" cy="265.0" r="4" fill="#007065"><title>最终版 · 326–350 轮 · 375.7 MiB</title></circle>
+<circle class="point" cx="755.5" cy="264.5" r="4" fill="#007065"><title>最终版 · 351–375 轮 · 380.3 MiB</title></circle>
+<circle class="point" cx="803.4" cy="263.9" r="4" fill="#007065"><title>最终版 · 376–400 轮 · 386.8 MiB</title></circle>
+<circle class="point" cx="851.3" cy="263.2" r="4" fill="#007065"><title>最终版 · 401–425 轮 · 392.9 MiB</title></circle>
+<circle class="point" cx="899.2" cy="262.7" r="4" fill="#007065"><title>最终版 · 426–450 轮 · 398.5 MiB</title></circle>
+<circle class="point" cx="947.1" cy="262.3" r="4" fill="#007065"><title>最终版 · 451–475 轮 · 402.4 MiB</title></circle>
+<circle class="point" cx="995.0" cy="261.7" r="4" fill="#007065"><title>最终版 · 476–500 轮 · 407.8 MiB</title></circle>
+<text x="38" y="353" style="font-weight:600;font-size:16px">每轮交互耗时，不含轮间等待（ms）</text>
+<text x="68" y="547.0" text-anchor="end" class="tick">0</text><path d="M85 543.0 H995" stroke="#d9e2ea"/>
+<text x="68" y="505.5" text-anchor="end" class="tick">150</text><path d="M85 501.5 H995" stroke="#d9e2ea"/>
+<text x="68" y="464.0" text-anchor="end" class="tick">300</text><path d="M85 460.0 H995" stroke="#d9e2ea"/>
+<text x="68" y="422.5" text-anchor="end" class="tick">450</text><path d="M85 418.5 H995" stroke="#d9e2ea"/>
+<text x="68" y="381.0" text-anchor="end" class="tick">600</text><path d="M85 377.0 H995" stroke="#d9e2ea"/>
+<text x="85.0" y="564" class="tick" text-anchor="middle">25</text>
+<text x="228.7" y="564" class="tick" text-anchor="middle">100</text>
+<text x="420.3" y="564" class="tick" text-anchor="middle">200</text>
+<text x="611.8" y="564" class="tick" text-anchor="middle">300</text>
+<text x="803.4" y="564" class="tick" text-anchor="middle">400</text>
+<text x="995.0" y="564" class="tick" text-anchor="middle">500</text>
+<polyline points="85.0,498.7 132.9,500.7 180.8,500.4 228.7,499.3 276.6,498.5 324.5,497.6 372.4,495.7 420.3,496.2 468.2,492.9 516.1,494.9 563.9,492.9 611.8,484.6 659.7,487.9 707.6,489.1 755.5,486.8 803.4,475.8 851.3,432.1 899.2,396.1 947.1,485.5 995.0,485.5" fill="none" stroke="#596a80" stroke-width="3" stroke-linejoin="round"/>
+<circle class="point" cx="85.0" cy="498.7" r="4" fill="#596a80"><title>优化前 · 1–25 轮 · 160.0 ms</title></circle>
+<circle class="point" cx="132.9" cy="500.7" r="4" fill="#596a80"><title>优化前 · 26–50 轮 · 153.0 ms</title></circle>
+<circle class="point" cx="180.8" cy="500.4" r="4" fill="#596a80"><title>优化前 · 51–75 轮 · 154.0 ms</title></circle>
+<circle class="point" cx="228.7" cy="499.3" r="4" fill="#596a80"><title>优化前 · 76–100 轮 · 158.0 ms</title></circle>
+<circle class="point" cx="276.6" cy="498.5" r="4" fill="#596a80"><title>优化前 · 101–125 轮 · 161.0 ms</title></circle>
+<circle class="point" cx="324.5" cy="497.6" r="4" fill="#596a80"><title>优化前 · 126–150 轮 · 164.0 ms</title></circle>
+<circle class="point" cx="372.4" cy="495.7" r="4" fill="#596a80"><title>优化前 · 151–175 轮 · 171.0 ms</title></circle>
+<circle class="point" cx="420.3" cy="496.2" r="4" fill="#596a80"><title>优化前 · 176–200 轮 · 169.0 ms</title></circle>
+<circle class="point" cx="468.2" cy="492.9" r="4" fill="#596a80"><title>优化前 · 201–225 轮 · 181.0 ms</title></circle>
+<circle class="point" cx="516.1" cy="494.9" r="4" fill="#596a80"><title>优化前 · 226–250 轮 · 174.0 ms</title></circle>
+<circle class="point" cx="563.9" cy="492.9" r="4" fill="#596a80"><title>优化前 · 251–275 轮 · 181.0 ms</title></circle>
+<circle class="point" cx="611.8" cy="484.6" r="4" fill="#596a80"><title>优化前 · 276–300 轮 · 211.0 ms</title></circle>
+<circle class="point" cx="659.7" cy="487.9" r="4" fill="#596a80"><title>优化前 · 301–325 轮 · 199.0 ms</title></circle>
+<circle class="point" cx="707.6" cy="489.1" r="4" fill="#596a80"><title>优化前 · 326–350 轮 · 195.0 ms</title></circle>
+<circle class="point" cx="755.5" cy="486.8" r="4" fill="#596a80"><title>优化前 · 351–375 轮 · 203.0 ms</title></circle>
+<circle class="point" cx="803.4" cy="475.8" r="4" fill="#596a80"><title>优化前 · 376–400 轮 · 243.0 ms</title></circle>
+<circle class="point" cx="851.3" cy="432.1" r="4" fill="#596a80"><title>优化前 · 401–425 轮 · 401.0 ms</title></circle>
+<circle class="point" cx="899.2" cy="396.1" r="4" fill="#596a80"><title>优化前 · 426–450 轮 · 531.0 ms</title></circle>
+<circle class="point" cx="947.1" cy="485.5" r="4" fill="#596a80"><title>优化前 · 451–475 轮 · 208.0 ms</title></circle>
+<circle class="point" cx="995.0" cy="485.5" r="4" fill="#596a80"><title>优化前 · 476–500 轮 · 208.0 ms</title></circle>
+<polyline points="85.0,516.4 132.9,517.0 180.8,517.3 228.7,517.0 276.6,518.7 324.5,518.7 372.4,517.0 420.3,518.1 468.2,516.7 516.1,516.7 563.9,516.4 611.8,517.3 659.7,517.5 707.6,518.7 755.5,516.4 803.4,516.4 851.3,517.3 899.2,517.0 947.1,516.7 995.0,517.3" fill="none" stroke="#007065" stroke-width="3" stroke-linejoin="round"/>
+<circle class="point" cx="85.0" cy="516.4" r="4" fill="#007065"><title>最终版 · 1–25 轮 · 96.0 ms</title></circle>
+<circle class="point" cx="132.9" cy="517.0" r="4" fill="#007065"><title>最终版 · 26–50 轮 · 94.0 ms</title></circle>
+<circle class="point" cx="180.8" cy="517.3" r="4" fill="#007065"><title>最终版 · 51–75 轮 · 93.0 ms</title></circle>
+<circle class="point" cx="228.7" cy="517.0" r="4" fill="#007065"><title>最终版 · 76–100 轮 · 94.0 ms</title></circle>
+<circle class="point" cx="276.6" cy="518.7" r="4" fill="#007065"><title>最终版 · 101–125 轮 · 88.0 ms</title></circle>
+<circle class="point" cx="324.5" cy="518.7" r="4" fill="#007065"><title>最终版 · 126–150 轮 · 88.0 ms</title></circle>
+<circle class="point" cx="372.4" cy="517.0" r="4" fill="#007065"><title>最终版 · 151–175 轮 · 94.0 ms</title></circle>
+<circle class="point" cx="420.3" cy="518.1" r="4" fill="#007065"><title>最终版 · 176–200 轮 · 90.0 ms</title></circle>
+<circle class="point" cx="468.2" cy="516.7" r="4" fill="#007065"><title>最终版 · 201–225 轮 · 95.0 ms</title></circle>
+<circle class="point" cx="516.1" cy="516.7" r="4" fill="#007065"><title>最终版 · 226–250 轮 · 95.0 ms</title></circle>
+<circle class="point" cx="563.9" cy="516.4" r="4" fill="#007065"><title>最终版 · 251–275 轮 · 96.0 ms</title></circle>
+<circle class="point" cx="611.8" cy="517.3" r="4" fill="#007065"><title>最终版 · 276–300 轮 · 93.0 ms</title></circle>
+<circle class="point" cx="659.7" cy="517.5" r="4" fill="#007065"><title>最终版 · 301–325 轮 · 92.0 ms</title></circle>
+<circle class="point" cx="707.6" cy="518.7" r="4" fill="#007065"><title>最终版 · 326–350 轮 · 88.0 ms</title></circle>
+<circle class="point" cx="755.5" cy="516.4" r="4" fill="#007065"><title>最终版 · 351–375 轮 · 96.0 ms</title></circle>
+<circle class="point" cx="803.4" cy="516.4" r="4" fill="#007065"><title>最终版 · 376–400 轮 · 96.0 ms</title></circle>
+<circle class="point" cx="851.3" cy="517.3" r="4" fill="#007065"><title>最终版 · 401–425 轮 · 93.0 ms</title></circle>
+<circle class="point" cx="899.2" cy="517.0" r="4" fill="#007065"><title>最终版 · 426–450 轮 · 94.0 ms</title></circle>
+<circle class="point" cx="947.1" cy="516.7" r="4" fill="#007065"><title>最终版 · 451–475 轮 · 95.0 ms</title></circle>
+<circle class="point" cx="995.0" cy="517.3" r="4" fill="#007065"><title>最终版 · 476–500 轮 · 93.0 ms</title></circle>
+<text x="38" y="605" class="tick">横轴为每组结束轮次。单机观测受并行负载影响，RSS 包含系统和运行时分配。</text></svg>

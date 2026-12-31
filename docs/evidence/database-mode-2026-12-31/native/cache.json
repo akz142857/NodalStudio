@@ -1,0 +1,178 @@
+{
+  "long": {
+    "prefill": 10000,
+    "timed": 1000,
+    "node": "v24.24.0",
+    "arch": "arm64",
+    "trials": [
+      {
+        "version": "baseline",
+        "round": 1,
+        "historyMs": 1526.6062920000002,
+        "timedMs": 225.892875,
+        "retainedKiB": 4491.3828125,
+        "summaries": 10980.0
+      },
+      {
+        "version": "current",
+        "round": 1,
+        "historyMs": 16.344082999999998,
+        "timedMs": 1.0825829999999996,
+        "retainedKiB": 409.9765625,
+        "summaries": 128.0
+      },
+      {
+        "version": "current",
+        "round": 2,
+        "historyMs": 15.991540999999991,
+        "timedMs": 1.1103340000000088,
+        "retainedKiB": 409.9765625,
+        "summaries": 128.0
+      },
+      {
+        "version": "baseline",
+        "round": 2,
+        "historyMs": 1524.279458,
+        "timedMs": 216.61533400000008,
+        "retainedKiB": 4491.3828125,
+        "summaries": 10980.0
+      },
+      {
+        "version": "baseline",
+        "round": 3,
+        "historyMs": 1492.184084,
+        "timedMs": 223.09012499999994,
+        "retainedKiB": 4491.3828125,
+        "summaries": 10980.0
+      },
+      {
+        "version": "current",
+        "round": 3,
+        "historyMs": 15.360457999999994,
+        "timedMs": 1.1622500000000002,
+        "retainedKiB": 409.9765625,
+        "summaries": 128.0
+      },
+      {
+        "version": "current",
+        "round": 4,
+        "historyMs": 15.554166999999993,
+        "timedMs": 1.0667920000000066,
+        "retainedKiB": 409.9765625,
+        "summaries": 128.0
+      },
+      {
+        "version": "baseline",
+        "round": 4,
+        "historyMs": 1494.203875,
+        "timedMs": 212.16579100000013,
+        "retainedKiB": 4491.3828125,
+        "summaries": 10980.0
+      },
+      {
+        "version": "baseline",
+        "round": 5,
+        "historyMs": 1502.516292,
+        "timedMs": 224.4362920000001,
+        "retainedKiB": 4491.4296875,
+        "summaries": 10980.0
+      },
+      {
+        "version": "current",
+        "round": 5,
+        "historyMs": 16.81425,
+        "timedMs": 1.0454170000000005,
+        "retainedKiB": 409.9375,
+        "summaries": 128.0
+      }
+    ]
+  },
+  "short": {
+    "prefill": 20,
+    "timed": 100,
+    "node": "v24.24.0",
+    "arch": "arm64",
+    "trials": [
+      {
+        "version": "baseline",
+        "round": 1,
+        "historyMs": 0.04658399999999574,
+        "timedMs": 0.500708000000003,
+        "retainedKiB": 62.8984375,
+        "summaries": 100.0
+      },
+      {
+        "version": "current",
+        "round": 1,
+        "historyMs": 0.05270800000000264,
+        "timedMs": 0.19179199999999952,
+        "retainedKiB": 105.265625,
+        "summaries": 100.0
+      },
+      {
+        "version": "current",
+        "round": 2,
+        "historyMs": 0.08233300000000554,
+        "timedMs": 0.18420899999999563,
+        "retainedKiB": 84.4765625,
+        "summaries": 100.0
+      },
+      {
+        "version": "baseline",
+        "round": 2,
+        "historyMs": 0.05091600000000085,
+        "timedMs": 0.5109169999999921,
+        "retainedKiB": 62.8984375,
+        "summaries": 100.0
+      },
+      {
+        "version": "baseline",
+        "round": 3,
+        "historyMs": 0.045000000000001705,
+        "timedMs": 0.5042089999999888,
+        "retainedKiB": 62.8984375,
+        "summaries": 100.0
+      },
+      {
+        "version": "current",
+        "round": 3,
+        "historyMs": 0.05612500000000864,
+        "timedMs": 0.16758299999999338,
+        "retainedKiB": 104.7578125,
+        "summaries": 100.0
+      },
+      {
+        "version": "current",
+        "round": 4,
+        "historyMs": 0.08758299999999508,
+        "timedMs": 0.19316700000000253,
+        "retainedKiB": 84.7109375,
+        "summaries": 100.0
+      },
+      {
+        "version": "baseline",
+        "round": 4,
+        "historyMs": 0.04620800000000713,
+        "timedMs": 0.5066669999999931,
+        "retainedKiB": 62.8984375,
+        "summaries": 100.0
+      },
+      {
+        "version": "baseline",
+        "round": 5,
+        "historyMs": 0.050374999999995396,
+        "timedMs": 0.4972500000000011,
+        "retainedKiB": 62.8984375,
+        "summaries": 100.0
+      },
+      {
+        "version": "current",
+        "round": 5,
+        "historyMs": 0.04708300000000065,
+        "timedMs": 0.1807500000000033,
+        "retainedKiB": 104.7109375,
+        "summaries": 100.0
+      }
+    ]
+  }
+}

@@ -20,6 +20,15 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 describe("current change review", () => {
+  it("keeps local review available while live capture is disabled", async () => {
+    const platform: NodalStudioPlatform = new WebPlatform();
+    const load = vi.spyOn(platform, "getChangeReview").mockResolvedValue({ ...base, coverage: "captureFailed" });
+    render(<ChangeReviewWorkspace platform={platform} sourceId="source" revision="1" onChanged={vi.fn()} onLocate={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Retry capture" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Refresh database" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reload review" }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+  });
   it("points to structure changes when the business impact view is empty", async () => {
     const { load, save } = setup({ ...base, impactCount: 0, structureCount: 1, total: 0, items: [] });
     expect(await screen.findByText("No business impact items in this round.")).toBeVisible();

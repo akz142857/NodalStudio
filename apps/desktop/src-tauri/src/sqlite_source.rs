@@ -475,18 +475,21 @@ pub async fn query(
         .map_err(|e| query_command_error(id, e))?;
     let token = CancellationToken::new();
     let _cancel_on_drop = token.clone().drop_guard();
-    crate::commands::query::register_active_read_query(state, profile.id, id, token.clone())
-        .await
-        .map_err(|e| query_command_error(id, e))?;
+    let registration =
+        crate::commands::query::register_active_read_query(state, profile.id, id, token.clone())
+            .await
+            .map_err(|e| query_command_error(id, e))?;
     if let Some(channel) = on_registered {
         let _ = channel.send(());
     }
     let state = state.clone();
     // No await separates registration from spawning the owner. A Stop received
     // after registration finds the token, and caller drop cannot skip cleanup.
-    tokio::spawn(async move { query_owned(&state, profile, input, request, token).await })
-        .await
-        .map_err(|_| query_command_error(id, QueryError::Internal))?
+    tokio::spawn(
+        async move { query_owned(&state, profile, input, request, token, registration).await },
+    )
+    .await
+    .map_err(|_| query_command_error(id, QueryError::Internal))?
 }
 
 async fn query_owned(
@@ -495,12 +498,13 @@ async fn query_owned(
     input: ExecuteReadonlyQueryInput,
     request: ExecuteQueryRequest,
     token: CancellationToken,
+    registration: crate::commands::query::ActiveQueryRegistration,
 ) -> Result<QueryExecutionResult, QueryCommandError> {
     let id = request.query_id;
     let started = Instant::now();
     let at = chrono::Utc::now().to_rfc3339();
     let result = execute_sqlite_readonly(profile, request, token).await;
-    state.active_queries.lock().await.remove(&id);
+    registration.finish().await;
     if input.table_browse {
         return result.map_err(|e| query_command_error(id, e));
     }
@@ -720,6 +724,22 @@ pub(crate) mod tests {
             table_browse: false,
         }
     }
+    #[tokio::test]
+    async fn registration_callback_panic_frees_the_slot_before_worker_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir.path().join("unopened.db"));
+        let state = app_state(&profile).await;
+        let request = query_request("SELECT 1");
+        let input = query_input(&profile, &request);
+        let worker_state = state.clone();
+        let channel = tauri::ipc::Channel::new(|_| panic!("registration callback failed"));
+        let caller = tokio::spawn(async move {
+            query(&worker_state, profile, input, request, Some(channel)).await
+        });
+        assert!(caller.await.unwrap_err().is_panic());
+        assert!(state.active_queries.lock().await.is_empty());
+    }
+
     #[tokio::test]
     async fn dropped_query_caller_releases_registry_after_worker_shutdown() {
         let dir = tempfile::tempdir().unwrap();
