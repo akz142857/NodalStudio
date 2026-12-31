@@ -344,6 +344,8 @@ export function OpsSidebarRegion({
         filter={filter}
         sidebarOpen={sidebarOpen}
         onSelectFilter={handleSelectFilter}
+        onCreateHost={() => setHostModal({ initialTab: "config" })}
+        onImport={sandboxed ? undefined : () => setImportOpen(true)}
         onCreateTag={() => setTagModal({})}
         onTagContextMenu={handleTagContextMenu}
       />

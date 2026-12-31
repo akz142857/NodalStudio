@@ -8,7 +8,7 @@ import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useResolvedTheme } from "../../design-system/theme";
-import { readPanelWidth, writePanelWidth } from "../../design-system/workspace-layout";
+import { readPanelWidth, writePanelWidth, WORKSPACE_ACTIVITY_WIDTH } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
@@ -17,13 +17,15 @@ import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/set
 import type { TerminalCommandRiskAssessment, TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
-import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { terminalEvidence } from "./terminal-evidence";
 import { IconButton } from "../IconButton";
 import { SidebarRail } from "../SidebarRail";
 import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
 import { formatCommandShortcut, commandBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
+import { sshReconnectTarget } from "./terminal-ssh-reconnect";
 import { TerminalCommandPalette } from "./TerminalCommandPalette";
 import { TerminalDiagnosticsHud } from "./TerminalDiagnosticsHud";
 import { TerminalHostKeyModal } from "./TerminalHostKeyModal";
@@ -75,7 +77,8 @@ import {
 } from "./terminal-persistence";
 import { hasActiveTerminalComposition } from "./terminal-input";
 import { terminalPresetTheme } from "./terminal-theme";
-import { collectPaneIds, containsPane, formatSshSessionTitle, formatTabTitle } from "./terminal-tree";
+import type { SidebarMode } from "./terminal-sidebar";
+import { collectPaneIds, computeSplitLayout, containsPane, formatSshSessionTitle, formatTabTitle } from "./terminal-tree";
 import type {
   FocusDirection,
   SplitSide,
@@ -93,6 +96,8 @@ export interface TerminalWorkspaceProps {
   opsMode?: "full" | "sandboxed";
   sidebarId?: string;
   sidebarOpen?: boolean;
+  onSidebarModeChange?: (mode: SidebarMode) => void;
+  onOpenDetails?: () => void;
   setSidebarOpen?: (open: boolean | ((prev: boolean) => boolean)) => void;
   detailsId?: string;
   detailsOpen?: boolean;
@@ -101,6 +106,7 @@ export interface TerminalWorkspaceProps {
   inlineAiOffline?: boolean;
   onOpenAiSettings?: () => void;
   visible: boolean;
+  revealCommandRef?: Ref<(paneId: string, commandId: string) => boolean>;
   tabSelectorRef?: Ref<(index: number, lastIfFewer: boolean) => void>;
   showShortcutBadges?: boolean;
   settings?: TerminalSettings;
@@ -129,7 +135,9 @@ export function TerminalWorkspace({
   opsApi,
   opsMode,
   sidebarId = "terminal-ops-sidebar",
-  sidebarOpen = true,
+  sidebarOpen,
+  onSidebarModeChange,
+  onOpenDetails,
   setSidebarOpen,
   detailsId,
   detailsOpen,
@@ -138,6 +146,7 @@ export function TerminalWorkspace({
   inlineAiOffline,
   onOpenAiSettings,
   visible,
+  revealCommandRef,
   tabSelectorRef,
   showShortcutBadges,
   settings = DEFAULT_TERMINAL_SETTINGS,
@@ -151,31 +160,24 @@ export function TerminalWorkspace({
   onConsumeOpenRequest,
 }: TerminalWorkspaceProps) {
   const { t } = useI18n();
-  const [internalSidebarOpen, setInternalSidebarOpen] = useState(sidebarOpen);
-  const resolvedSidebarOpen = setSidebarOpen ? sidebarOpen : internalSidebarOpen;
-  const resolvedSetSidebarOpen = setSidebarOpen ?? setInternalSidebarOpen;
-  const mainColumn = useRef<HTMLDivElement>(null);
+  const workspace = useRef<HTMLElement>(null);
+  const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = workspace.current;
+    if (!visible || !el) return;
+    const measure = () => { if (el.clientWidth > 0) setWorkspaceWidth(el.clientWidth); };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visible]);
   const detailsPanel = useRef<HTMLElement>(null);
   const [preferredDetailsWidth, setPreferredDetailsWidth] = useState(() =>
     readPanelWidth(TERMINAL_DETAILS_WIDTH_KEY, TERMINAL_DETAILS_DEFAULT_WIDTH, TERMINAL_DETAILS_MIN_WIDTH, TERMINAL_DETAILS_MAX_WIDTH));
-  const [maxDetailsWidth, setMaxDetailsWidth] = useState(TERMINAL_DETAILS_MAX_WIDTH);
-  const detailsWidth = Math.min(preferredDetailsWidth, maxDetailsWidth);
-
-  useLayoutEffect(() => {
-    const main = mainColumn.current;
-    const details = detailsPanel.current;
-    if (!visible || !detailsOpen || !main || !details || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      const availableWidth = main.clientWidth + details.clientWidth;
-      if (availableWidth > 0) {
-        setMaxDetailsWidth(Math.max(120, Math.min(TERMINAL_DETAILS_MAX_WIDTH, Math.floor(availableWidth / 2))));
-      }
-    });
-    observer.observe(main);
-    observer.observe(details);
-    return () => observer.disconnect();
-  }, [detailsOpen, visible]);
-
   const [store] = useState(createTerminalStore);
   const tabs = useTerminalStore(store, (state) => state.tabs);
   const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
@@ -232,6 +234,42 @@ export function TerminalWorkspace({
   const syncGroups = useTerminalSyncGroupsStore(syncGroupsStore, (state) => state.groups);
   const [opsStore] = useState(createOpsStore);
   const hosts = useOpsStore(opsStore, (state) => state.hosts);
+  const loaded = useOpsStore(opsStore, state => state.loaded);
+  const hostsWidth = useOpsStore(opsStore, state => state.sidebarWidth);
+  const grid = useMemo(() => activeTab?.kind === "terminal" && !activeTab.zoomedPaneId
+    ? computeSplitLayout(activeTab.root).panes
+    : activeTab?.kind === "terminal" ? [{ paneId: activeTab.activePaneId, width: 1 }] : [], [activeTab]);
+  // Work from the entire workspace, not the shrinking center column. Otherwise
+  // collapsing either panel can trigger an endless collapse/expand loop.
+  const gridWidth = Math.ceil(Math.max(400, ...grid.map(({ paneId, width }) =>
+    (40 * (panes[paneId]?.cellWidth || settings.fontSize * 0.61) + 24) / width)));
+  const available = workspaceWidth ? workspaceWidth - (opsApi ? WORKSPACE_ACTIVITY_WIDTH : 0) : Infinity;
+  const compact = available < gridWidth + hostsWidth + 1 + (detailsOpen ? preferredDetailsWidth + 1 : 0);
+  const sidebarMode = compact ? "compact" : loaded && !hosts.length ? "empty" : "normal";
+  useLayoutEffect(() => {
+    if (visible && opsApi) onSidebarModeChange?.(sidebarMode);
+  }, [onSidebarModeChange, opsApi, sidebarMode, visible]);
+  const [internalSidebarOpen, setInternalSidebarOpen] = useState<boolean>();
+  const resolvedSidebarOpen = (setSidebarOpen ? sidebarOpen : internalSidebarOpen ?? sidebarOpen) ?? sidebarMode === "normal";
+  const resolvedSetSidebarOpen = setSidebarOpen ?? ((open) =>
+    setInternalSidebarOpen(typeof open === "function" ? open(resolvedSidebarOpen) : open));
+  const mainAndDetails = available - (opsApi && resolvedSidebarOpen ? hostsWidth + 1 : 0);
+  const overlayDetails = detailsOpen && mainAndDetails < gridWidth + preferredDetailsWidth + 1;
+  const maxDetailsWidth = Math.max(TERMINAL_DETAILS_MIN_WIDTH, Math.min(TERMINAL_DETAILS_MAX_WIDTH, Math.floor(mainAndDetails / 2)));
+  const detailsWidth = Math.min(preferredDetailsWidth, maxDetailsWidth);
+  useEffect(() => {
+    if (!visible || !overlayDetails || !onCloseDetails) return;
+    const close = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing
+        || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
+      if (!detailsPanel.current?.contains(document.activeElement)) return;
+      event.preventDefault();
+      onCloseDetails();
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [onCloseDetails, overlayDetails, visible]);
+  const mainWidth = mainAndDetails - (detailsOpen && !overlayDetails ? detailsWidth + 1 : 0);
   const tags = useOpsStore(opsStore, (state) => state.tags);
   const portRuntime = useOpsStore(opsStore, (state) =>
     remotePortsOpen && activePane?.sshHostId ? state.runtimes[activePane.sshHostId] : undefined);
@@ -326,16 +364,10 @@ export function TerminalWorkspace({
       showToast(t("terminal.history.outputEvicted"));
       return;
     }
-    const isRemote = Boolean(pane.sshHostId || pane.sessionKind === "ssh");
-    const attachment = buildTerminalAttachment({
+    const { attachment, cwd } = terminalEvidence(pane, {
       kind: "terminal_command",
-      rawText: read.text,
-      paneId: pane.paneId,
-      commandId: cmd.id,
-      commandText: cmd.commandText,
-      cwd: cmd.cwd ?? pane.cwd,
-      isRemote,
-      exitCode: cmd.exitCode,
+      rawText: read.text || (cmd.exitCode === undefined ? "" : `(exit ${cmd.exitCode})`),
+      command: read.summary,
       preTruncated: Boolean(read.omittedLines),
       titleFallback: `#${cmd.seq}`,
     });
@@ -348,7 +380,7 @@ export function TerminalWorkspace({
         prompt: "",
         notice,
         switchToWorkspace,
-        cwd: isRemote ? undefined : (cmd.cwd ?? pane.cwd),
+        cwd,
       });
       if (!switchToWorkspace) showToast(notice);
     } else {
@@ -357,8 +389,13 @@ export function TerminalWorkspace({
   }, [onSendAttachmentToAgent, onSendToAgent, showToast, t]);
 
   const activePaneCommands = historySnapshot?.target === historyTarget ? historySnapshot?.commands : undefined;
+  const [inspectedCommand, setInspectedCommand] = useState<string>();
+  const failedCommands = activePaneCommands?.filter(cmd => cmd.exitCode !== undefined && cmd.exitCode !== 0);
+  const inspected = activePaneCommands?.find(cmd => cmd.id === inspectedCommand) ?? failedCommands?.[0];
+  const inspectingFailure = inspected?.exitCode !== undefined && inspected.exitCode !== 0;
+  const inspectionTitle = t(inspectingFailure ? "terminal.failure.title" : "terminal.failure.selected");
   const visiblePaneCommands = (failuresOnly
-    ? activePaneCommands?.filter((cmd) => cmd.exitCode !== undefined && cmd.exitCode !== 0)
+    ? failedCommands
     : activePaneCommands
   )?.slice(0, 12) ?? [];
 
@@ -415,11 +452,29 @@ export function TerminalWorkspace({
     };
   }, [api, reviewedCommand, reviewedProduction, reviewedRemote]);
 
+  // External opens can be the first visit. Restore disconnected placeholders
+  // before appending the requested tab, without creating an extra local shell.
+  const restoreLayoutEnabled = settings.restoreWorkspaceLayout !== false;
+  const initializeLayout = useCallback(() => {
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+    if (restoreLayoutEnabled && !store.getState().tabs.length) {
+      const saved = loadTerminalWorkspaceLayout();
+      if (saved) store.getState().restoreLayout(saved);
+    }
+  }, [restoreLayoutEnabled, store]);
+
+  useEffect(() => {
+    if (!visible || initializedRef.current || openRequest) return;
+    initializeLayout();
+    if (!store.getState().tabs.length) store.getState().createTab();
+  }, [initializeLayout, openRequest, store, visible]);
+
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
     consumedRequestIdRef.current = openRequest.id;
     queueMicrotask(() => setPendingCommand(null));
-    initializedRef.current = true;
+    initializeLayout();
     const sanitizedCommand = openRequest.command
       ? stripTerminalControlChars(openRequest.command).trim()
       : "";
@@ -470,7 +525,7 @@ export function TerminalWorkspace({
       }
     }
     onConsumeOpenRequest?.(openRequest.id);
-  }, [openRequest, onConsumeOpenRequest, store]);
+  }, [initializeLayout, openRequest, onConsumeOpenRequest, store]);
 
   const deliverCommand = useCallback((request: PendingCommand) => {
     if (request.requestId !== consumedRequestIdRef.current) return;
@@ -524,19 +579,6 @@ export function TerminalWorkspace({
     },
     [store, visible],
   );
-
-  // Restore saved layout (as disconnected placeholders) or spawn the first tab lazily on first visit
-  const restoreLayoutEnabled = settings.restoreWorkspaceLayout !== false;
-  useEffect(() => {
-    if (!visible || initializedRef.current || openRequest) return;
-    initializedRef.current = true;
-    if (store.getState().tabs.length === 0) {
-      const restored = restoreLayoutEnabled ? loadTerminalWorkspaceLayout() : null;
-      if (!restored || !store.getState().restoreLayout(restored)) {
-        store.getState().createTab();
-      }
-    }
-  }, [visible, store, openRequest, restoreLayoutEnabled]);
 
   useEffect(() => {
     if (!restoreLayoutEnabled) {
@@ -810,7 +852,7 @@ export function TerminalWorkspace({
         ? (cleanExit ? "disconnected" : "linkDown")
         : undefined;
       const nextDisconnectReason = isRemote
-        ? (ended.disconnectReason ?? (cleanExit ? "user" : signal ? "signal" : exitCode === 255 ? "network" : "exitCode"))
+        ? (ended.disconnectReason ?? (cleanExit ? "user" : signal ? "signal" : "exitCode"))
         : undefined;
       state.updatePane(paneId, {
         sessionId: undefined,
@@ -881,7 +923,7 @@ export function TerminalWorkspace({
   }, [showToast, store, syncGroupsStore, t]);
 
   const handleLaunchSavedProfile = useCallback((profile: SavedLocalTerminalProfile) => {
-    initializedRef.current = true;
+    initializeLayout();
     store.getState().createTab({
       shell: profile.shell,
       cwd: profile.cwd,
@@ -889,7 +931,7 @@ export function TerminalWorkspace({
       color: profile.color,
       pendingStartupCommand: profile.startupCommand,
     });
-  }, [store]);
+  }, [initializeLayout, store]);
 
   const openAgentRecovery = useRef<OpenAgentRecovery>(null);
   const launchQuickCommand = useRef<((command: QuickCommand) => void) | null>(null);
@@ -971,6 +1013,15 @@ export function TerminalWorkspace({
     const tiledId = store.getState().tileOpenTerminals(terminalTabs.map((tab) => tab.id));
     if (tiledId) {
       setTabScope("all");
+      // The input target stayed mounted, so its usual mount/visibility focus
+      // effect won't run when the toolbar or command palette gives up focus.
+      window.requestAnimationFrame(() => {
+        const state = store.getState();
+        const tab = state.tabs.find(item => item.id === tiledId);
+        if (tab?.kind !== "terminal" || state.activeTabId !== tiledId || state.searchPaneId
+          || workspace.current?.hidden || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
+        controllersRef.current.get(tab.activePaneId)?.focus();
+      });
       showToast(t("terminal.tile.success", { count: Math.min(16, totalPanes) }));
     }
   }, [scopedTabs, showToast, store, t]);
@@ -1057,6 +1108,21 @@ export function TerminalWorkspace({
   }, [paletteOpen, renamingTabId, scopedTabs, store, visible]);
 
   useImperativeHandle(tabSelectorRef, () => selectTabByIndex, [selectTabByIndex]);
+  useImperativeHandle(revealCommandRef, () => (paneId, commandId) => {
+    const state = store.getState();
+    const tab = state.tabs.find(item => item.kind === "terminal" && containsPane(item.root, paneId));
+    const controller = controllersRef.current.get(paneId);
+    // A restored pane or a reconnected shell may reuse the pane id. Only
+    // navigate when xterm can still locate this execution in the live buffer.
+    if (tab?.kind !== "terminal" || !controller?.selectCommand?.(commandId)) return false;
+    if (tab.zoomedPaneId && tab.zoomedPaneId !== paneId) state.toggleZoomPane(tab.id, tab.zoomedPaneId);
+    state.setSearchPaneId(undefined);
+    state.setActivePane(tab.id, paneId);
+    state.selectTab(tab.id);
+    setInspectedCommand(commandId);
+    onOpenDetails?.();
+    return true;
+  }, [onOpenDetails, store]);
 
   // Listen for Cmd+W routed from App.tsx / desktop_menu.rs and external open-at-cwd requests
   useEffect(() => {
@@ -1069,7 +1135,7 @@ export function TerminalWorkspace({
     };
     const onOpenAtEvent = (event: Event) => {
       const detail = (event as CustomEvent<{ cwd?: string; title?: string }>).detail;
-      initializedRef.current = true;
+      initializeLayout();
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -1111,7 +1177,7 @@ export function TerminalWorkspace({
       window.removeEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [cycleTab, handleCloseActive, handleCreateTab, selectTabByIndex, store, visible]);
+  }, [cycleTab, handleCloseActive, handleCreateTab, initializeLayout, selectTabByIndex, store, visible]);
 
   const hostActions = useMemo<TerminalHostActions>(
     () => ({
@@ -1213,6 +1279,7 @@ export function TerminalWorkspace({
 
   return (
     <section
+      ref={workspace}
       className="terminal-workspace ds-surface"
       data-has-ops={Boolean(opsApi) || undefined}
       aria-label={t("terminal.title")}
@@ -1227,8 +1294,14 @@ export function TerminalWorkspace({
           sidebarOpen={resolvedSidebarOpen}
           setSidebarOpen={resolvedSetSidebarOpen}
           sshHostSessions={sshHostSessions}
-          onOpenSshTerminal={handleOpenSshTerminal}
-          onSelectSshSession={handleSelectSshSession}
+          onOpenSshTerminal={(target) => {
+            handleOpenSshTerminal(target);
+            if (compact) resolvedSetSidebarOpen(false);
+          }}
+          onSelectSshSession={(tabId, paneId) => {
+            handleSelectSshSession(tabId, paneId);
+            if (compact) resolvedSetSidebarOpen(false);
+          }}
           onCloseSshSession={handleClosePane}
           onRetrySshSession={handleRetrySshSession}
           onNotify={showToast}
@@ -1236,8 +1309,10 @@ export function TerminalWorkspace({
         />
       )}
 
-      <div className="terminal-main-column" ref={mainColumn}>
+      <div className="terminal-main-column">
       <TerminalTabBar
+        width={mainWidth}
+        preferVertical={mainWidth < gridWidth * 2}
         tabs={scopedTabs}
         showShortcutBadges={showShortcutBadges && !renamingTabId && !paletteOpen}
         tabScope={effectiveTabScope}
@@ -1392,135 +1467,132 @@ export function TerminalWorkspace({
             />
           </div>
         ) : (
-          tabs.map((tab) => {
-            const tabVisible = visible && tab.id === activeTabId;
-            if (tab.kind === "markdown") return (
+          <>
+            {tabs.map((tab) => tab.kind === "markdown" && (
               <div key={tab.id} id={`terminal-panel-${tab.id}`} aria-labelledby={`terminal-tab-${tab.id}`}
                 role="tabpanel" className="terminal-tab-panel" hidden={tab.id !== activeTabId}>
-                {codeReview && <TerminalMarkdownPreview api={codeReview} document={tab.document} visible={tabVisible}
+                {codeReview && <TerminalMarkdownPreview api={codeReview} document={tab.document} visible={visible && tab.id === activeTabId}
                   onOpenInCode={codeNavigation?.open} />}
               </div>
-            );
-            const paneIds = collectPaneIds(tab.root);
-            const isSplit = paneIds.length > 1;
-            return (
-              <div
-                key={tab.id}
-                role="tabpanel"
-                id={`terminal-panel-${tab.id}`}
-                aria-labelledby={`terminal-tab-${tab.id}`}
-                className="terminal-tab-panel terminal-shell-panel"
-                style={shellPaletteStyle}
-                hidden={tab.id !== activeTabId}
-              >
-                <TerminalSplitTree
-                  node={tab.root}
-                  zoomedPaneId={tab.zoomedPaneId}
-                  onRatioChange={(splitId, ratio) =>
-                    store.getState().setSplitRatio(tab.id, splitId, ratio)
-                  }
-                  renderPane={(paneId) => {
-                    const pane = panes[paneId];
-                    if (!pane) return null;
-                    const uploadSession = api.remoteTransfers && api.readRemotePath ? remoteFileSession(pane) : undefined;
-                    return (
-                      <TerminalPane
-                        key={pane.paneId}
-                        api={api}
-                        pane={pane}
-                        settings={settings}
-                        colorMode={palette ? undefined : colorMode}
-                        visible={tabVisible && (!tab.zoomedPaneId || tab.zoomedPaneId === paneId)}
-                        isActive={tab.activePaneId === pane.paneId}
-                        isSplit={isSplit}
-                        isZoomed={tab.zoomedPaneId === pane.paneId}
-                        isProduction={Boolean(pane.sshHostId && productionHostIds.has(pane.sshHostId))}
-                        autoReconnect={Boolean(
-                          pane.sshHostId
-                          && hostById.get(pane.sshHostId)?.autoReconnect !== false,
-                        )}
-                        privilegeStatus={privilegeStatusByScope[pane.sshHostId ?? "local"]}
-                        onFillPrivilegeSecret={opsApi && typeof opsApi.fillPrivilegeSecret === "function"
-                          ? (sessionId: string, kind: PrivilegeSecretKind) => opsApi.fillPrivilegeSecret!(sessionId, pane.sshHostId ?? "local", kind)
-                          : undefined}
-                        onOpenPrivilegeSettings={opsApi && typeof opsApi.savePrivilegeSecret === "function"
-                          ? () => setPrivilegeModalTarget({
-                              scopeId: pane.sshHostId ?? "local",
-                              label: pane.sshHostName || pane.shellName || t("terminal.detailsLocalShell"),
-                            })
-                          : undefined}
-                        onOpenHostKeyCheck={pane.sshHostId && opsApi && typeof opsApi.checkHostKey === "function"
-                          ? () => {
-                              const found = hostById.get(pane.sshHostId!);
-                              if (found) setHostKeyModalHost(found);
-                            }
-                          : undefined}
-                        searchOpen={searchPaneId === pane.paneId}
-                        codeNavigation={codeNavigation}
-                        onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
-                        onSendToAgent={onSendToAgent}
-                        onSendAttachmentToAgent={onSendAttachmentToAgent}
-                        inlineAiOffline={inlineAiOffline}
-                        onOpenAiSettings={onOpenAiSettings}
-                        onCommandHistoryChange={paneId === historyId ? syncPaneCommandHistory : undefined}
-                        hostActions={hostActions}
-                        registerController={registerController}
-                        onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
-                        onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
-                        onPaneAttention={() => handlePaneAttention(tab.id)}
-                        onPaneActivity={() => store.getState().setTabUnreadOutput(tab.id, true)}
-                        onNotify={showToast}
-                        onUploadFiles={uploadSession ? () => setRemoteFiles({
-                          paneId, sessionId: uploadSession, focusPathOnOpen: false, uploadRequestId: crypto.randomUUID(),
-                        }) : undefined}
-                        onDropUploadToCwd={uploadSession && api.remoteTransfers && api.readRemotePath ? (token) => {
-                          const transfers = api.remoteTransfers;
-                          const readRemotePath = api.readRemotePath;
-                          if (!transfers || !readRemotePath) return;
-                          setRemoteFiles({ paneId, sessionId: uploadSession, focusPathOnOpen: false });
-                          void (async () => {
-                            let directory = pane.cwd;
-                            if (!directory) {
-                              const resolved = await readRemotePath(uploadSession, null, "directory").catch(() => undefined);
-                              if (resolved?.kind === "directory") directory = resolved.path;
-                            }
-                            if (!directory) {
-                              showToast(t("terminal.drop.remoteCwdUnavailable"));
-                              return;
-                            }
-                            if (!token) {
-                              reportDropLimit(remoteTransferStore, uploadSession, directory);
-                              return;
-                            }
-                            await startRemoteTransfer(remoteTransferStore, transfers, uploadSession, {
-                              kind: "uploadDrop",
-                              directory,
-                              token,
-                              renameOnConflict: true,
-                            });
-                          })();
-                        } : undefined}
-                        remoteTransferInProgress={uploadSession === activeRemoteSession && transferring}
-                        syncStatus={syncGroupsStore.getState().getPaneStatus(pane.paneId)}
-                        onToggleSyncIsolated={(id, isolated) => syncGroupsStore.getState().setPaneIsolated(id, isolated)}
-                        onLeaveSyncGroup={(id) => syncGroupsStore.getState().removePane(id)}
-                        onBroadcastInput={handleBroadcastInput}
-                        onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tab.id, id, exitCode, signal, livedMs)}
-                        onClosePane={(id) => {
-                          syncGroupsStore.getState().removePane(id);
-                          handleClosePane(tab.id, id);
-                        }}
-                        onRestartPane={handleRestartPane}
-                        onSearchOpenChange={(id, open) =>
-                          store.getState().setSearchPaneId(open ? id : undefined)
-                        }
-                      />
-                    );
-                  }}
-                />
-              </div>
-            );
-          })
+            ))}
+            <div
+              role="tabpanel"
+              id="terminal-shell-panel"
+              aria-labelledby={activeTab?.kind === "terminal" ? `terminal-tab-${activeTab.id}` : undefined}
+              className="terminal-tab-panel terminal-shell-panel"
+              style={shellPaletteStyle}
+              hidden={activeTab?.kind !== "terminal"}
+            >
+              <TerminalSplitTree
+                tabs={tabs}
+                activeTabId={activeTabId}
+                onRatioChange={(tabId, splitId, ratio) => store.getState().setSplitRatio(tabId, splitId, ratio)}
+                renderPane={(paneId, tab) => {
+                  const tabVisible = visible && tab.id === activeTabId;
+                  const isSplit = tab.root.kind !== "pane";
+                  const pane = panes[paneId];
+                  if (!pane) return null;
+                  const uploadSession = api.remoteTransfers && api.readRemotePath ? remoteFileSession(pane) : undefined;
+                  return (
+                    <TerminalPane
+                      key={pane.paneId}
+                      api={api}
+                      pane={pane}
+                      settings={settings}
+                      colorMode={palette ? undefined : colorMode}
+                      visible={tabVisible && (!tab.zoomedPaneId || tab.zoomedPaneId === paneId)}
+                      isActive={tab.activePaneId === pane.paneId}
+                      isSplit={isSplit}
+                      isZoomed={tab.zoomedPaneId === pane.paneId}
+                      isProduction={Boolean(pane.sshHostId && productionHostIds.has(pane.sshHostId))}
+                      shellReconnectTarget={pane.sshHostId && !inlineAiOffline
+                        ? sshReconnectTarget(hostById.get(pane.sshHostId)) : undefined}
+                      privilegeStatus={privilegeStatusByScope[pane.sshHostId ?? "local"]}
+                      onFillPrivilegeSecret={opsApi && typeof opsApi.fillPrivilegeSecret === "function"
+                        ? (sessionId: string, kind: PrivilegeSecretKind) => opsApi.fillPrivilegeSecret!(sessionId, pane.sshHostId ?? "local", kind)
+                        : undefined}
+                      onOpenPrivilegeSettings={opsApi && typeof opsApi.savePrivilegeSecret === "function"
+                        ? () => setPrivilegeModalTarget({
+                            scopeId: pane.sshHostId ?? "local",
+                            label: pane.sshHostName || pane.shellName || t("terminal.detailsLocalShell"),
+                          })
+                        : undefined}
+                      onOpenHostKeyCheck={pane.sshHostId && opsApi && typeof opsApi.checkHostKey === "function"
+                        ? () => {
+                            const found = hostById.get(pane.sshHostId!);
+                            if (found) setHostKeyModalHost(found);
+                          }
+                        : undefined}
+                      onInspectFailure={onOpenDetails && (() => {
+                        store.getState().setActivePane(tab.id, pane.paneId);
+                        setInspectedCommand(undefined);
+                        onOpenDetails();
+                      })}
+                      searchOpen={searchPaneId === pane.paneId}
+                      codeNavigation={codeNavigation}
+                      onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
+                      onSendToAgent={onSendToAgent}
+                      onSendAttachmentToAgent={onSendAttachmentToAgent}
+                      inlineAiOffline={inlineAiOffline}
+                      onOpenAiSettings={onOpenAiSettings}
+                      onCommandHistoryChange={paneId === historyId ? syncPaneCommandHistory : undefined}
+                      hostActions={hostActions}
+                      registerController={registerController}
+                      onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
+                      onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
+                      onPaneAttention={() => handlePaneAttention(tab.id)}
+                      onPaneActivity={() => store.getState().setTabUnreadOutput(tab.id, true)}
+                      onNotify={showToast}
+                      onUploadFiles={uploadSession ? () => setRemoteFiles({
+                        paneId, sessionId: uploadSession, focusPathOnOpen: false, uploadRequestId: crypto.randomUUID(),
+                      }) : undefined}
+                      onDropUploadToCwd={uploadSession && api.remoteTransfers && api.readRemotePath ? (token) => {
+                        const transfers = api.remoteTransfers;
+                        const readRemotePath = api.readRemotePath;
+                        if (!transfers || !readRemotePath) return;
+                        setRemoteFiles({ paneId, sessionId: uploadSession, focusPathOnOpen: false });
+                        void (async () => {
+                          let directory = pane.cwd;
+                          if (!directory) {
+                            const resolved = await readRemotePath(uploadSession, null, "directory").catch(() => undefined);
+                            if (resolved?.kind === "directory") directory = resolved.path;
+                          }
+                          if (!directory) {
+                            showToast(t("terminal.drop.remoteCwdUnavailable"));
+                            return;
+                          }
+                          if (!token) {
+                            reportDropLimit(remoteTransferStore, uploadSession, directory);
+                            return;
+                          }
+                          await startRemoteTransfer(remoteTransferStore, transfers, uploadSession, {
+                            kind: "uploadDrop",
+                            directory,
+                            token,
+                            renameOnConflict: true,
+                          });
+                        })();
+                      } : undefined}
+                      remoteTransferInProgress={uploadSession === activeRemoteSession && transferring}
+                      syncStatus={syncGroupsStore.getState().getPaneStatus(pane.paneId)}
+                      onToggleSyncIsolated={(id, isolated) => syncGroupsStore.getState().setPaneIsolated(id, isolated)}
+                      onLeaveSyncGroup={(id) => syncGroupsStore.getState().removePane(id)}
+                      onBroadcastInput={handleBroadcastInput}
+                      onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tab.id, id, exitCode, signal, livedMs)}
+                      onClosePane={(id) => {
+                        syncGroupsStore.getState().removePane(id);
+                        handleClosePane(tab.id, id);
+                      }}
+                      onRestartPane={handleRestartPane}
+                      onSearchOpenChange={(id, open) =>
+                        store.getState().setSearchPaneId(open ? id : undefined)
+                      }
+                    />
+                  );
+                }}
+              />
+            </div>
+          </>
         )}
 
         {filesSession && api.readRemotePath && <TerminalRemoteFilesPanel key={filesSession.uploadRequestId ?? filesSession.sessionId}
@@ -1763,7 +1835,7 @@ export function TerminalWorkspace({
       </div>
       </div>
 
-      {detailsOpen && <SidebarRail side="right" expanded controls={detailsId}
+      {detailsOpen && !overlayDetails && <SidebarRail side="right" expanded controls={detailsId}
         label={t("navigation.resize", { value0: t("terminal.details") })}
         width={detailsWidth} minWidth={Math.min(TERMINAL_DETAILS_MIN_WIDTH, maxDetailsWidth)} maxWidth={maxDetailsWidth}
         onResize={(width) => {
@@ -1771,13 +1843,55 @@ export function TerminalWorkspace({
           setPreferredDetailsWidth(width);
         }}
         onToggle={onCloseDetails} />}
-      {detailsOpen && <aside id={detailsId} ref={detailsPanel} className="terminal-session-details" aria-label={t("terminal.details")}
+      {detailsOpen && <aside id={detailsId} ref={detailsPanel} className="terminal-session-details" data-overlay={overlayDetails || undefined} aria-label={t("terminal.details")}
         style={{ width: detailsWidth }}>
         <header>
           <h2>{t("terminal.details")}</h2>
           {onOpenTerminalSettings && <IconButton icon="settings" className="terminal-header-tool"
             label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
+          {onCloseDetails && <IconButton icon="close" className="terminal-header-tool"
+            label={t("terminal.hideDetails")} onClick={onCloseDetails} />}
         </header>
+        {activePane && inspected && (
+          <section className="terminal-failure" data-failed={inspectingFailure || undefined} aria-label={inspectionTitle}>
+            <header>
+              <h3>{inspectionTitle}</h3>
+              {inspected.exitCode !== undefined && <code className="terminal-command-exit-pill" data-failed={inspectingFailure || undefined}>exit {inspected.exitCode}</code>}
+              <IconButton icon="search" className="terminal-header-tool" label={t("terminal.history.jumpToCommand")}
+                disabled={!(inspected.canJump ?? inspected.hasLiveOutput)}
+                onClick={() => {
+                  const ctrl = controllersRef.current.get(activePane.paneId);
+                  if (ctrl?.selectCommand?.(inspected.id)) {
+                    if (overlayDetails) onCloseDetails?.();
+                    ctrl.focus();
+                  }
+                }} />
+            </header>
+            <code className="terminal-failure-command">{inspected.commandText || `#${inspected.seq}`}</code>
+            <dl>
+              <dt>{t("terminal.failure.source")}</dt>
+              <dd><bdi>{remotePane ? t("terminal.identity.remote", { value0: activePane.sshHostName || activePane.shellName || "SSH" })
+                : t("terminal.identity.local", { value0: activePane.shellName })}</bdi></dd>
+              <dt>{t("terminal.failure.directory")}</dt>
+              <dd><code><bdi>{inspected.cwd || t("terminal.history.unknownDirectory")}</bdi></code></dd>
+            </dl>
+            {inspected.cwd && activePane.cwd && inspected.cwd !== activePane.cwd && (
+              <p className="terminal-failure-directory">{t("terminal.failure.changed")}</p>
+            )}
+            {inspected.evicted || inspected.outputDiscarded ? (
+              <p>{t("terminal.history.outputEvicted")}</p>
+            ) : (onSendAttachmentToAgent || onSendToAgent) && (
+              <>
+                <Button type="button" size="small" variant="primary" disabled={!inspected.hasLiveOutput}
+                  onClick={() => handleSendHistoryCommand(activePane, inspected, true)}>
+                  <ActionIcon name="ai" />
+                  {t("terminal.failure.review")}
+                </Button>
+                <p>{t("terminal.failure.hint")}</p>
+              </>
+            )}
+          </section>
+        )}
         {activePane ? <dl>
           <dt>{t("terminal.detailsStatus")}</dt>
           <dd>{t(`terminal.detailsStatus.${activePane.status}`)}</dd>
@@ -1787,56 +1901,11 @@ export function TerminalWorkspace({
             <dt>{t("terminal.detailsCommandExitCode")}</dt>
             <dd><code>{activePane.lastCommandExitCode}</code></dd>
           </>}
-          {!remotePane && activePane.cwd && <>
+          {activePane.cwd && <>
             <dt>{t("terminal.detailsDirectory")}</dt>
             <dd><code>{activePane.cwd}</code></dd>
           </>}
         </dl> : <p>{t("terminal.emptyTitle")}</p>}
-        {(onSendAttachmentToAgent || onSendToAgent) && activePane && activePane.lastCommandExitCode !== undefined && activePane.lastCommandExitCode !== 0 && (
-          <div className="terminal-details-agent-action">
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => {
-                const ctrl = controllersRef.current.get(activePane.paneId);
-                const latestCmd = ctrl?.listCommands?.().at(-1);
-                const readResult = latestCmd ? ctrl?.readCommandOutput?.(latestCmd.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS }) : undefined;
-                const raw = readResult?.ok
-                  ? readResult.text.trim()
-                  : (ctrl?.getLastCommandOutput?.()?.trim() ?? "");
-                const effectiveCwd = latestCmd?.cwd ?? activePane.cwd;
-                const effectiveExit = latestCmd?.exitCode ?? activePane.lastCommandExitCode;
-                const attachment = buildTerminalAttachment({
-                  kind: "terminal_command",
-                  rawText: raw || `(exit ${effectiveExit})`,
-                  paneId: activePane.paneId,
-                  commandId: latestCmd?.id,
-                  commandText: latestCmd?.commandText,
-                  cwd: effectiveCwd,
-                  isRemote: remotePane,
-                  exitCode: effectiveExit,
-                  preTruncated: Boolean(readResult?.ok && readResult.omittedLines),
-                  titleFallback: latestCmd ? `#${latestCmd.seq}` : t("terminal.history.commandFallback"),
-                });
-                if (onSendAttachmentToAgent) {
-                  onSendAttachmentToAgent({
-                    attachment,
-                    prompt: "",
-                    notice: t("terminal.paneMenu.sentToAgent"),
-                    switchToWorkspace: true,
-                    cwd: remotePane ? undefined : effectiveCwd,
-                  });
-                } else {
-                  onSendToAgent?.(t("terminal.paneMenu.agentCommandLead") + formatAttachmentsForPrompt([attachment]), t("terminal.paneMenu.sentToAgent"));
-                }
-              }}
-            >
-              <ActionIcon name="ai" />
-              <span>{t("terminal.paneMenu.sendCommandOutputToAgent")}</span>
-            </Button>
-          </div>
-        )}
         {activePane && activePaneCommands && activePaneCommands.length > 0 && (
           <section className="terminal-command-history" aria-label={t("terminal.history.title")}>
             <div className="terminal-command-history-head">
@@ -1870,7 +1939,11 @@ export function TerminalWorkspace({
                           : t("terminal.history.outputEvicted")}
                         onClick={() => {
                           const ctrl = controllersRef.current.get(activePane.paneId);
-                          if (ctrl?.selectCommand?.(cmd.id)) ctrl.focus();
+                          if (ctrl?.selectCommand?.(cmd.id)) {
+                            setInspectedCommand(cmd.id);
+                            if (overlayDetails) onCloseDetails?.();
+                            ctrl.focus();
+                          }
                         }}
                       >
                         <span className="terminal-command-history-label">{label}</span>

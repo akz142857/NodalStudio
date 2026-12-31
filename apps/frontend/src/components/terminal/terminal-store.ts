@@ -567,7 +567,13 @@ export function createTerminalStore() {
         }
       }
       if (collectedPaneIds.length < 2) return undefined;
+      const previous = sourceTabs.find(tab => tab.id === state.activeTabId);
       const tiledPaneIds = collectedPaneIds.slice(0, 16);
+      // When the grid is capped, the user's current shell still owns input.
+      if (previous?.kind === "terminal" && !tiledPaneIds.includes(previous.activePaneId)
+        && collectedPaneIds.includes(previous.activePaneId)) {
+        tiledPaneIds[tiledPaneIds.length - 1] = previous.activePaneId;
+      }
       const tiledSet = new Set(tiledPaneIds);
       const root = buildTiledSplitTree(tiledPaneIds, () => makeId("split"));
       if (!root) return undefined;
@@ -580,7 +586,8 @@ export function createTerminalStore() {
         pinned: false,
         color: "none",
         root,
-        activePaneId: tiledPaneIds[0],
+        activePaneId: previous?.kind === "terminal" && tiledSet.has(previous.activePaneId)
+          ? previous.activePaneId : tiledPaneIds[0],
         createdAt: Date.now(),
       };
 

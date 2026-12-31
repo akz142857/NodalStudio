@@ -593,12 +593,9 @@ impl PtySession {
 
                 if !consumer_dropped {
                     if is_ssh {
-                        let (conn_state, reason) = if exit_code == Some(255) {
-                            (
-                                TerminalConnectionState::LinkDown,
-                                Some(TerminalDisconnectReason::Network),
-                            )
-                        } else if signal.is_some() {
+                        // OpenSSH also exits 255 for login/host-key errors and remote
+                        // programs can return it deliberately. It cannot prove a drop.
+                        let (conn_state, reason) = if signal.is_some() {
                             (
                                 TerminalConnectionState::LinkDown,
                                 Some(TerminalDisconnectReason::Signal),

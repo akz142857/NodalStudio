@@ -12,12 +12,13 @@ import type {
   PrivilegeSecretKind,
   PrivilegeSecretStatus,
 } from "../../platform/ops";
-import { parseTerminalError, type SshRttSnapshot, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
+import { parseTerminalError, type SshRttSnapshot, type TerminalDisconnectReason, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SCOPED_SELECT_ALL_EVENT } from "../editor-selection";
 import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view/code-review-file-types";
 import { stripTerminalControlChars } from "../agents/renderer";
-import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { terminalEvidence } from "./terminal-evidence";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { formatCommandShortcut, matchesCodeShortcut, shortcutDigit, commandBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
@@ -40,6 +41,8 @@ import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createT
 import { parseOsc7Path } from "./terminal-tree";
 import { useRegisterTerminalFocusTarget } from "./terminal-focus-bridge";
 import { TerminalInputPausedBanner } from "./TerminalInputPausedBanner";
+import { PreviousSshOutput, SshReconnectCountdown } from "./TerminalSshRecovery";
+import { confirmedSshNetworkLoss } from "./terminal-ssh-reconnect";
 import { TerminalPasteReview, type TerminalPasteChoice } from "./TerminalPasteReview";
 import type {
   FocusDirection,
@@ -50,8 +53,8 @@ import type {
 
 export interface TerminalHostActions {
   onCloseActive: () => void;
-  onSplit: (paneId: string, side: SplitSide) => void;
-  onRenameActiveTab: () => void;
+  onSplit?: (paneId: string, side: SplitSide) => void;
+  onRenameActiveTab?: () => void;
   onCycleTab: (delta: 1 | -1) => void;
   onSelectTabByIndex?: (index: number, selectLastIfFewer?: boolean) => void;
   onFocusAdjacent: (direction: FocusDirection) => void;
@@ -91,11 +94,12 @@ export interface TerminalPaneProps {
   isSplit: boolean;
   isZoomed: boolean;
   isProduction?: boolean;
-  autoReconnect?: boolean;
+  shellReconnectTarget?: string;
   privilegeStatus?: PrivilegeSecretStatus;
   onFillPrivilegeSecret?: (sessionId: string, kind: PrivilegeSecretKind) => Promise<PrivilegeFillResult | undefined>;
   onOpenPrivilegeSettings?: () => void;
   onOpenHostKeyCheck?: () => void;
+  onInspectFailure?: () => void;
   searchOpen: boolean;
   codeNavigation?: TerminalCodeNavigation;
   onOpenMarkdown?: (target: CodeFileOpenRequest) => void;
@@ -134,11 +138,12 @@ export function TerminalPane({
   isSplit,
   isZoomed,
   isProduction = false,
-  autoReconnect = false,
+  shellReconnectTarget,
   privilegeStatus,
   onFillPrivilegeSecret,
   onOpenPrivilegeSettings,
   onOpenHostKeyCheck,
+  onInspectFailure,
   searchOpen,
   codeNavigation,
   onOpenMarkdown,
@@ -311,15 +316,17 @@ export function TerminalPane({
     sessionId?: string;
     cwd?: string;
     readRecentError?: () => string | undefined;
+    failed?: TerminalCommandSummary;
+    errorTruncated?: boolean;
     selection?: string;
+    selectionCommand?: TerminalCommandSummary;
   }>();
   const [sshRtt, setSshRtt] = useState<SshRttSnapshot | null>(null);
   const [privilegePromptKind, setPrivilegePromptKind] = useState<"sudo" | "totp" | null>(null);
   const privilegeFillPending = useRef<string | undefined>(undefined);
   const [privilegeFill, setPrivilegeFill] = useState<{ sessionId: string; kind: PrivilegeSecretKind; loading: boolean }>();
-  const [graceReconnect, setGraceReconnect] = useState<{ secondsLeft: number; attempt: number } | null>(null);
-  const graceCancelRef = useRef(false);
-  const consecutiveDropsRef = useRef(0);
+  const [previousSsh, setPreviousSsh] = useState<{ generation: number; output: string }>();
+  const [retrySsh, setRetrySsh] = useState<{ generation: number; target: string }>();
   const unreadReportedRef = useRef(false);
   const privilegeEligibleRef = useRef(false);
   const pendingStartupCommandRef = useRef<string | undefined>(pane.pendingStartupCommand);
@@ -583,6 +590,7 @@ export function TerminalPane({
 
   const [searchQuery, setSearchQuery] = useState("");
   const [inputPaused, setInputPaused] = useState<false | "failed" | "overflow">(false);
+  const writable = !inputPaused && pane.status === "running" && (!remote || !pane.connectionState || pane.connectionState === "active");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const [matchStatus, setMatchStatus] = useState<{ index: number; count: number } | null>(null);
@@ -592,6 +600,7 @@ export function TerminalPane({
   const [copyFeedback, setCopyFeedback] = useState<"copied" | "failed" | "empty">();
   const [paneMenu, setPaneMenu] = useState<{
     x: number; y: number; selection: string; path?: TerminalPath; canResolveCodeFile: boolean; codeFile?: CodeFileOpenRequest;
+    selectionCwd?: string;
     lineText?: string;
     programCopy?: NonNullable<typeof programCopyRef.current>;
     canStartCopyMode: boolean;
@@ -677,9 +686,13 @@ export function TerminalPane({
       sessionId,
       cwd: pane.cwd,
       selection,
+      selectionCommand: selection ? history?.commandForSelection() : undefined,
+      failed,
       readRecentError: failed && history ? () => {
         if (sessionIdRef.current !== sessionId || commandHistoryRef.current !== history) return undefined;
         const read = history.readCommandOutput(failed.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS });
+        if (read.ok && read.omittedLines) setInlineAiContext(current =>
+          current?.failed === failed ? { ...current, errorTruncated: true } : current);
         return read.ok ? read.text : undefined;
       } : undefined,
     });
@@ -721,75 +734,20 @@ export function TerminalPane({
     };
   }, [api.measureSshRtt, pane.sessionId, rttEligible]);
 
-  // Reset consecutive drop budget once an SSH session reaches a healthy active state.
-  useEffect(() => {
-    if (pane.status === "running" && (!remote || pane.connectionState === "active")) {
-      consecutiveDropsRef.current = 0;
-    }
-  }, [pane.connectionState, pane.status, remote]);
-
-  // Bounded 30s Grace Period auto-reconnect (3s -> 6s -> 10s, max 3 attempts) for dropped SSH sessions.
-  const graceEligible = Boolean(
-    remote
-    && autoReconnect
-    && pane.status === "exited"
-    && pane.connectionState === "linkDown"
-    && pane.disconnectReason !== "user"
-    && pane.disconnectReason !== "auth"
-    && pane.disconnectReason !== "hostKey"
-    && pane.disconnectReason !== "offline",
-  );
-  const onRestartPaneRef = useRef(onRestartPane);
-  useLayoutEffect(() => {
-    onRestartPaneRef.current = onRestartPane;
-  }, [onRestartPane]);
-
-  useEffect(() => {
-    if (!graceEligible) {
-      graceCancelRef.current = false;
+  // Capture the destination once, without restarting a live shell on preference changes.
+  const reconnectTarget = useEffectEvent(() => shellReconnectTarget);
+  if (retrySsh && (retrySsh.generation !== pane.restartNonce || retrySsh.target !== shellReconnectTarget)) {
+    setRetrySsh(undefined);
+  }
+  const copyRecentOutput = (output?: string) => {
+    if (!output) {
+      onNotify?.(t("terminal.noRecentOutput"));
       return;
     }
-    if (graceCancelRef.current) return;
-    const backoffSteps = [3, 6, 10];
-    const attemptIndex = consecutiveDropsRef.current;
-    if (attemptIndex >= backoffSteps.length) {
-      return;
-    }
-    let secondsLeft = backoffSteps[attemptIndex] ?? 5;
-    const attemptNumber = attemptIndex + 1;
-    let cancelled = false;
-    const triggerReconnect = () => {
-      if (cancelled || graceCancelRef.current) return;
-      consecutiveDropsRef.current += 1;
-      setGraceReconnect(null);
-      onRestartPaneRef.current(paneIdRef.current);
-    };
-    const startFrame = requestAnimationFrame(() => {
-      if (!cancelled) setGraceReconnect({ secondsLeft, attempt: attemptNumber });
+    void writeTerminalClipboard(output, api).then((ok) => {
+      onNotify?.(eventT(ok ? "terminal.copiedRecentOutput" : "terminal.copyMode.failed"));
     });
-    const tick = window.setInterval(() => {
-      if (cancelled || graceCancelRef.current) return;
-      secondsLeft -= 1;
-      if (secondsLeft <= 0) {
-        window.clearInterval(tick);
-        triggerReconnect();
-      } else {
-        setGraceReconnect({ secondsLeft, attempt: attemptNumber });
-      }
-    }, 1000);
-    const onOnline = () => {
-      window.clearInterval(tick);
-      triggerReconnect();
-    };
-    window.addEventListener("online", onOnline);
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(startFrame);
-      window.clearInterval(tick);
-      window.removeEventListener("online", onOnline);
-      setGraceReconnect(null);
-    };
-  }, [graceEligible, pane.restartNonce]);
+  };
 
   const isDisconnectedPlaceholder = pane.status === "disconnected";
 
@@ -915,7 +873,12 @@ export function TerminalPane({
 
     const disposables: { dispose: () => void }[] = [];
     const screen = term.element?.querySelector<HTMLElement>(".xterm-screen");
-    const syncRowHeight = () => {
+    const syncGridSize = () => {
+      const width = Number.parseFloat(screen?.style.width ?? "");
+      if (width > 0 && term.cols > 0) {
+        // Round away subpixel variation when the fit addon changes column count.
+        onUpdatePaneRef.current(paneIdRef.current, { cellWidth: Math.round(width / term.cols * 4) / 4 });
+      }
       // Both xterm renderers set the screen's inline height to the rendered grid height.
       const height = Number.parseFloat(screen?.style.height ?? "");
       if (height > 0 && term.rows > 0) {
@@ -923,8 +886,8 @@ export function TerminalPane({
       }
     };
     if (screen) {
-      syncRowHeight();
-      const screenObserver = new MutationObserver(syncRowHeight);
+      syncGridSize();
+      const screenObserver = new MutationObserver(syncGridSize);
       screenObserver.observe(screen, { attributes: true, attributeFilter: ["style"] });
       disposables.push({ dispose: () => {
         screenObserver.disconnect();
@@ -958,7 +921,7 @@ export function TerminalPane({
       stopCopyMode(true);
     }));
     disposables.push(term.onResize(({ cols }) => {
-      syncRowHeight();
+      syncGridSize();
       history.resize(cols);
       setFindMatch(undefined);
       validateCopyMode();
@@ -1052,9 +1015,9 @@ export function TerminalPane({
     let lastCwdReport: { path: string } | undefined;
     disposables.push(
       term.parser.registerOscHandler(7, (payload) => {
-        const parsed = parseOsc7Path(payload);
         const kind = sessionKindRef.current;
-        if (kind === "local" || kind === "sandboxLocal") history.reportDirectory(parseOsc7Path(payload, true));
+        const parsed = parseOsc7Path(payload, kind !== "ssh");
+        history.reportDirectory(parsed);
         if (parsed && parsed !== lastCwdReport?.path) {
           if (kind === "ssh") {
             lastCwdReport = { path: parsed };
@@ -1155,7 +1118,7 @@ export function TerminalPane({
     };
     disposables.push(
       listenForTerminalInput(term, apple, (data, fromKey) => {
-        if (!sessionIdRef.current || inputWriter.paused) return;
+        if (!sessionIdRef.current || inputWriterRef.current !== inputWriter || inputWriter.paused) return;
         const sample = inputPerf.synchronousCommitSample();
         const userInput = fromKey || explicitKey || !data.startsWith("\x1b") || data.startsWith("\x1b[200~");
         const broadcast = userInput && activeRef.current ? onBroadcastInputRef.current?.(paneIdRef.current, data) : undefined;
@@ -1181,7 +1144,7 @@ export function TerminalPane({
 
     disposables.push(
       term.onBinary((data) => {
-        if (!sessionIdRef.current) return;
+        if (!sessionIdRef.current || inputWriterRef.current !== inputWriter) return;
         const bytes = new Uint8Array(data.length);
         for (let i = 0; i < data.length; i += 1) {
           bytes[i] = data.charCodeAt(i) & 0xff;
@@ -1325,7 +1288,7 @@ export function TerminalPane({
           if (event.key === "ArrowDown") { event.preventDefault(); actions.onFocusAdjacent("down"); return false; }
         }
         if (event.shiftKey && !event.altKey && !event.ctrlKey) {
-          if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
+          if (key === "d") return runOnce(() => actions.onSplit?.(paneIdRef.current, "down"));
           if (key === "z") return runOnce(() => actions.onToggleZoom(paneIdRef.current));
           if (key === "p" && actions.onOpenCommandPalette) return runOnce(() => actions.onOpenCommandPalette?.());
           if (event.key === "ArrowUp") { event.preventDefault(); commandHistoryRef.current?.navigate(-1); return false; }
@@ -1340,8 +1303,8 @@ export function TerminalPane({
           if (event.key === "ArrowUp" && term.buffer.active.type === "normal") { event.preventDefault(); term.scrollToTop(); return false; }
           if (event.key === "ArrowDown" && term.buffer.active.type === "normal") { event.preventDefault(); term.scrollToBottom(); return false; }
           if (key === "w") return runOnce(actions.onCloseActive);
-          if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
-          if (key === "r") return runOnce(actions.onRenameActiveTab);
+          if (key === "d") return runOnce(() => actions.onSplit?.(paneIdRef.current, "right"));
+          if (key === "r") return runOnce(() => actions.onRenameActiveTab?.());
           if (key === "k") return runOnce(clearTerminal);
           if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
           if (key === "i") return runOnce(() => openInlineAiRef.current());
@@ -1365,9 +1328,9 @@ export function TerminalPane({
       if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
         if (key === "a") { event.preventDefault(); term.selectAll(); return false; }
         if (key === "w") return runOnce(actions.onCloseActive);
-        if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
-        if (key === "e") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
-        if (key === "r") return runOnce(actions.onRenameActiveTab);
+        if (key === "d") return runOnce(() => actions.onSplit?.(paneIdRef.current, "right"));
+        if (key === "e") return runOnce(() => actions.onSplit?.(paneIdRef.current, "down"));
+        if (key === "r") return runOnce(() => actions.onRenameActiveTab?.());
         if (key === "k") return runOnce(clearTerminal);
         if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
         if (key === "i") return runOnce(() => openInlineAiRef.current());
@@ -1493,6 +1456,11 @@ export function TerminalPane({
     const startupEvents: TerminalStreamEvent[] = [];
     let spawned = false;
     let sshActivated = false;
+    const originalTarget = reconnectTarget();
+    let hasControlChannel = false;
+    let established = false;
+    let onlineAtActivation = false;
+    let disconnectReason: TerminalDisconnectReason | undefined;
     let backendReportedConnectionState = false;
     const handleStreamEvent = (event: TerminalStreamEvent) => {
       if (event.kind === "data") {
@@ -1523,7 +1491,13 @@ export function TerminalPane({
         }
       } else if (event.kind === "connectionState") {
         backendReportedConnectionState = true;
-        if (event.state === "active") sshActivated = true;
+        if (event.state === "active") {
+          sshActivated = true;
+          // Without a control socket the first PTY bytes may just be a login prompt.
+          established = hasControlChannel;
+          onlineAtActivation = navigator.onLine;
+        }
+        disconnectReason = event.reason;
         onUpdatePaneRef.current(paneIdRef.current, {
           connectionState: event.state,
           disconnectReason: event.reason,
@@ -1546,7 +1520,28 @@ export function TerminalPane({
         if (resolvePasteReview.current) finishPasteReview();
         previewScanner.reset();
         if (sessionId) localPreviewPortsStore.removeSession(sessionId);
-        onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, event.signal ?? undefined, Date.now() - spawnedAt);
+        const notifyExit = () => onPaneExitRef.current(
+          paneIdRef.current, event.exitCode ?? null, event.signal ?? undefined, Date.now() - spawnedAt,
+        );
+        if (pane.sshHostId) {
+          const dropped = confirmedSshNetworkLoss(
+            established, disconnectReason, event.exitCode, event.signal, onlineAtActivation && !navigator.onLine,
+          );
+          // Drain the final queued xterm writes before exposing the reconnect action.
+          // Keep only one rendered tail in memory. A failed login must not erase it.
+          term.write("", () => {
+            if (cancelled) return;
+            const generation = pane.restartNonce;
+            const output = recentTerminalOutput(term).slice(-32_768).replace(/^[\uDC00-\uDFFF]/u, "");
+            setPreviousSsh((old) => old && hasControlChannel && !established ? old : { generation, output });
+            if (dropped && originalTarget && originalTarget === reconnectTarget()) {
+              setRetrySsh({ generation, target: originalTarget });
+            }
+            notifyExit();
+          });
+        } else {
+          notifyExit();
+        }
       } else if (event.kind === "error") {
         onUpdatePaneRef.current(paneIdRef.current, { status: "error", errorMessage: event.message });
       }
@@ -1581,6 +1576,7 @@ export function TerminalPane({
         acks.bind(result.sessionId);
         spawned = true;
         sessionKindRef.current = result.sessionKind;
+        hasControlChannel = result.sessionKind === "ssh" && result.sshChannelAvailable === true;
         screenshotUploadRef.current = result.sessionKind === "ssh" && result.sshChannelAvailable === true;
         lastSentSizeRef.current = {
           sessionId: result.sessionId,
@@ -1605,7 +1601,7 @@ export function TerminalPane({
         });
         startupEvents.splice(0).forEach(handleStreamEvent);
         // Deterministically deliver a saved profile's startup command once the PTY session is live.
-        const startupCmd = pendingStartupCommandRef.current?.trim();
+        const startupCmd = pane.sshHostId ? undefined : pendingStartupCommandRef.current?.trim();
         if (startupCmd && !inputWriter.paused && sessionIdRef.current === result.sessionId) {
           pendingStartupCommandRef.current = undefined;
           onUpdatePaneRef.current(paneIdRef.current, { pendingStartupCommand: undefined });
@@ -1998,6 +1994,7 @@ export function TerminalPane({
       x: event.clientX,
       y: event.clientY,
       selection,
+      selectionCwd: selection ? history?.commandForSelection()?.cwd : undefined,
       programCopy: selection ? undefined : currentProgramCopy(),
       lineText: !selection && terminal && cell ? terminalTextAtRow(terminal, cell.row) : undefined,
       path,
@@ -2076,22 +2073,13 @@ export function TerminalPane({
     const trimmed = rawText.trim();
     if (!trimmed) return;
     const cmd = options?.command;
-    const effectiveCwd = cmd?.cwd ?? pane.cwd;
-    const effectiveExitCode = kind === "command" ? (cmd?.exitCode ?? pane.lastCommandExitCode) : undefined;
-    const isRemote = Boolean(pane.sshHostId || pane.sessionKind === "ssh");
-    const attachment = buildTerminalAttachment({
-      kind: kind === "command" ? "terminal_command" : "terminal_selection",
-      rawText: trimmed,
-      paneId: pane.paneId,
-      commandId: cmd?.id,
-      commandText: cmd?.commandText,
-      cwd: effectiveCwd,
-      isRemote,
-      exitCode: effectiveExitCode,
+    const { attachment, cwd } = terminalEvidence(pane, kind === "command" ? {
+      kind: "terminal_command", command: cmd, rawText: trimmed,
       preTruncated: options?.preTruncated,
-      titleFallback: kind === "command"
-        ? (cmd ? `#${cmd.seq}` : t("terminal.history.commandFallback"))
-        : t("terminal.history.selectionFallback"),
+      titleFallback: cmd ? `#${cmd.seq}` : t("terminal.history.commandFallback"),
+    } : {
+      kind: "terminal_selection", selectionCwd: paneMenu?.selectionCwd,
+      rawText: trimmed, titleFallback: t("terminal.history.selectionFallback"),
     });
     const lead = t(
       kind === "command"
@@ -2107,7 +2095,7 @@ export function TerminalPane({
         prompt: "",
         notice,
         switchToWorkspace: options?.switchToWorkspace ?? true,
-        cwd: isRemote ? undefined : effectiveCwd,
+        cwd,
       });
       return;
     }
@@ -2301,19 +2289,21 @@ export function TerminalPane({
         }] : []),
       ] : []),
     ] : []),
-    {
-      label: t("terminal.menu.splitRight"),
-      leading: <ActionIcon name="splitRight" />,
-      trailing: menuShortcut("Mod+D", "Ctrl+Shift+D"),
-      separatorBefore: true,
-      run: () => hostActions.onSplit(pane.paneId, "right"),
-    },
-    {
-      label: t("terminal.menu.splitDown"),
-      leading: <ActionIcon name="splitDown" />,
-      trailing: menuShortcut("Mod+Shift+D", "Ctrl+Shift+E"),
-      run: () => hostActions.onSplit(pane.paneId, "down"),
-    },
+    ...(hostActions.onSplit ? [
+      {
+        label: t("terminal.menu.splitRight"),
+        leading: <ActionIcon name="splitRight" />,
+        trailing: menuShortcut("Mod+D", "Ctrl+Shift+D"),
+        separatorBefore: true,
+        run: () => hostActions.onSplit?.(pane.paneId, "right"),
+      },
+      {
+        label: t("terminal.menu.splitDown"),
+        leading: <ActionIcon name="splitDown" />,
+        trailing: menuShortcut("Mod+Shift+D", "Ctrl+Shift+E"),
+        run: () => hostActions.onSplit?.(pane.paneId, "down"),
+      },
+    ] : []),
     ...(isSplit
       ? [
           {
@@ -2324,13 +2314,15 @@ export function TerminalPane({
           },
         ]
       : []),
-    {
-      label: t("terminal.menu.changeTitle"),
-      leading: <ActionIcon name="edit" />,
-      trailing: menuShortcut("Mod+R", "Ctrl+Shift+R"),
-      separatorBefore: true,
-      run: () => hostActions.onRenameActiveTab(),
-    },
+    ...(hostActions.onRenameActiveTab ? [
+      {
+        label: t("terminal.menu.changeTitle"),
+        leading: <ActionIcon name="edit" />,
+        trailing: menuShortcut("Mod+R", "Ctrl+Shift+R"),
+        separatorBefore: true,
+        run: () => hostActions.onRenameActiveTab?.(),
+      },
+    ] : []),
     {
       label: t("terminal.paneMenu.clear"),
       leading: <ActionIcon name="eraser" />,
@@ -2431,13 +2423,20 @@ export function TerminalPane({
           </span>
         </div>
       )}
-      {(isSplit || remote || allowProgramClipboard) && (
-        <div className="terminal-pane-identity">
+      {(!hostActions.onSplit && !allowProgramClipboard) ? null : (
+        <div className="terminal-pane-identity" data-writable={writable} data-production={isProduction || undefined}>
+          {isActive && <span className="terminal-pane-current">
+            {t(writable ? "terminal.identity.current" : pane.status === "starting" ? "terminal.detailsStatus.starting" : "terminal.identity.readOnly")}
+          </span>}
           <ActionIcon name={remote ? "server" : "terminal"} />
           <bdi title={targetLabel}>{targetLabel}</bdi>
-          {remote && pane.connectionState && pane.connectionState !== "active" && (
-            <span className="terminal-pane-conn-badge" data-state={pane.connectionState}>
-              {t(`terminal.connectionState.${pane.connectionState}`)}
+          {pane.cwd && <bdi className="terminal-pane-path" title={pane.cwd}>{pane.cwd}</bdi>}
+          {isProduction && <span className="terminal-pane-production">{t("terminal.identity.production")}</span>}
+          {remote && (
+            <span className="terminal-pane-conn-badge" data-state={writable ? "active" : pane.connectionState}>
+              {pane.status === "running"
+                ? t(`terminal.connectionState.${pane.connectionState ?? "active"}`)
+                : t(`terminal.detailsStatus.${pane.status}`)}
             </span>
           )}
           {rttEligible && sshRtt?.status === "measured" && sshRtt.millis !== undefined && (
@@ -2454,9 +2453,23 @@ export function TerminalPane({
               {t("terminal.rtt.timeout")}
             </span>
           )}
-          {isActive && <span className="terminal-pane-current">{t("terminal.identity.current")}</span>}
+          {onInspectFailure && !!pane.lastCommandExitCode && (
+            <button type="button" className="terminal-pane-failure" onClick={onInspectFailure}
+              aria-label={t("terminal.failure.inspect", { code: pane.lastCommandExitCode })}
+              title={t("terminal.failure.inspect", { code: pane.lastCommandExitCode })}>
+              exit {pane.lastCommandExitCode}
+            </button>
+          )}
           {allowProgramClipboard && <span title={t("terminal.clipboard.allowProgramHint")}>{t("terminal.clipboard.allowed")}</span>}
         </div>
+      )}
+      {previousSsh && previousSsh.generation !== pane.restartNonce && (
+        <PreviousSshOutput
+          key={previousSsh.generation}
+          output={previousSsh.output}
+          onCopy={() => copyRecentOutput(previousSsh.output)}
+          onDismiss={() => setPreviousSsh(undefined)}
+        />
       )}
       {searchOpen && !copyModeActive && (
         <div
@@ -2789,7 +2802,10 @@ export function TerminalPane({
           isProduction={Boolean(isProduction)}
           offline={inlineAiOffline}
           readRecentError={inlineAiContext.readRecentError}
+          recentErrorCwd={inlineAiContext.failed?.cwd}
           selection={inlineAiContext.selection}
+          selectionCwd={inlineAiContext.selectionCommand?.cwd}
+          onPreview={api.previewInlineAiCommand}
           onSuggest={api.suggestInlineAiCommand}
           onOpenSettings={onOpenAiSettings}
           onInsertCommand={(command, execute) => {
@@ -2810,16 +2826,26 @@ export function TerminalPane({
           }}
           onCopyCommand={(command) => copyText(command)}
           onSendToAgent={canSendAgent ? (prompt, { recentError, selection }) => {
-            const evidence = [...new Set([selection, recentError].filter(Boolean))].join("\n\n");
-            const attachment = evidence ? buildTerminalAttachment({
-              kind: "terminal_selection", rawText: evidence, paneId: pane.paneId,
-              cwd: inlineAiContext.cwd, isRemote: remote, titleFallback: t("terminal.inlineAi.context"),
+            const failed = inlineAiContext.failed;
+            const errorEvidence = recentError && failed ? terminalEvidence(pane, {
+              kind: "terminal_command", command: failed, rawText: recentError,
+              titleFallback: `#${failed.seq}`, preTruncated: inlineAiContext.errorTruncated,
             }) : undefined;
+            const sameOutput = selection === recentError && inlineAiContext.selectionCommand?.id === failed?.id;
+            const selectionEvidence = selection && !sameOutput ? terminalEvidence(pane, {
+              kind: "terminal_selection", rawText: selection, selectionCwd: inlineAiContext.selectionCommand?.cwd,
+              titleFallback: t("terminal.history.selectionFallback"),
+            }) : undefined;
+            const primary = errorEvidence ?? selectionEvidence;
+            const additionalAttachment = errorEvidence && selectionEvidence?.attachment;
             const notice = t("terminal.paneMenu.sentToAgent");
             if (onSendAttachmentToAgent) return onSendAttachmentToAgent({
-              attachment, prompt, notice, switchToWorkspace: true, cwd: remote ? undefined : inlineAiContext.cwd,
+              attachment: primary?.attachment, additionalAttachment, prompt, notice, switchToWorkspace: true,
+              cwd: primary ? primary.cwd : remote ? undefined : inlineAiContext.cwd,
             });
-            return onSendToAgent?.(prompt + (attachment ? formatAttachmentsForPrompt([attachment]) : ""), notice);
+            const attachments = primary ? [primary.attachment] : [];
+            if (additionalAttachment) attachments.push(additionalAttachment);
+            return onSendToAgent?.(prompt + formatAttachmentsForPrompt(attachments), notice);
           } : undefined}
           onClose={(restoreFocus = true) => {
             setInlineAiContext(undefined);
@@ -2941,13 +2967,16 @@ export function TerminalPane({
       }} />}
 
       {(pane.status === "exited" || pane.status === "error") && (
-        <div className="terminal-pane-status-banner" role="status">
+        <div className={remote ? "terminal-pane-status-banner terminal-ssh-status" : "terminal-pane-status-banner"} role="status">
           <span>
-            {graceReconnect
-              ? t("terminal.graceReconnect.countdown", {
-                  seconds: graceReconnect.secondsLeft,
-                  attempt: graceReconnect.attempt,
-                })
+            {retrySsh && pane.status === "exited" && pane.connectionState === "linkDown"
+              ? <SshReconnectCountdown
+                  onRetry={() => {
+                    setRetrySsh(undefined);
+                    onRestartPane(pane.paneId);
+                  }}
+                  onCancel={() => setRetrySsh(undefined)}
+                />
               : pane.status === "error"
                 ? t("terminal.errorBanner", { value0: pane.errorMessage ?? "" })
                 : pane.exitSignal
@@ -2955,31 +2984,12 @@ export function TerminalPane({
                   : pane.exitCode === null || pane.exitCode === undefined
                   ? t("terminal.exitedBanner")
                   : t("terminal.exitedWithCode", { value0: pane.exitCode })}
+            {remote && <span> {t("terminal.graceReconnect.hint")}</span>}
           </span>
           <div className="terminal-pane-status-actions">
-            {graceReconnect && (
-              <Button
-                type="button"
-                size="small"
-                variant="ghost"
-                onClick={() => {
-                  graceCancelRef.current = true;
-                  setGraceReconnect(null);
-                }}
-              >
-                {t("terminal.graceReconnect.cancel")}
-              </Button>
-            )}
             {pane.status === "exited" && <Button type="button" size="small" variant="secondary" onClick={() => {
               const term = terminalRef.current;
-              const output = term && recentTerminalOutput(term);
-              if (output) {
-                void writeTerminalClipboard(output, api).then((ok) => {
-                  onNotify?.(eventT(ok ? "terminal.copiedRecentOutput" : "terminal.copyMode.failed"));
-                });
-              } else {
-                onNotify?.(t("terminal.noRecentOutput"));
-              }
+              copyRecentOutput(term ? recentTerminalOutput(term) : undefined);
             }}>{t("terminal.copyRecentOutput")}</Button>}
             {isFolderRecoveryError && api.pickFolder && (
               <Button type="button" size="small" onClick={() => void handleReauthorizeFolder()}>

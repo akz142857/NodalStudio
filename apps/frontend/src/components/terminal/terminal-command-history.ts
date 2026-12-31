@@ -50,6 +50,7 @@ export interface TerminalCommandOutputOptions {
 }
 
 const maxCommands = 128;
+const maxFailureMarks = 12;
 const maxWrappedRows = 128;
 const maxOscPayloadLen = 640;
 const pemExtensionBudget = 16_384;
@@ -105,12 +106,14 @@ export function createTerminalCommandHistory(
   let running: Running | undefined;
   let candidate: { path: string; point: Point } | undefined;
   const completed: Completed[] = [];
+  const failureMarks = new Set<IDecoration>();
   let firstLiveIndex = 0;
   let lastCompleted: Completed | undefined;
   let selection: { id: string; viewportY: number } | undefined;
   let highlight: IDecoration | undefined;
   let columns = term.cols;
-  let generation = 1;
+  // A pane survives a reconnect, its xterm and command counter do not.
+  const historyId = crypto.randomUUID();
   let nextSeq = 0;
 
   function cursor(): Point {
@@ -199,6 +202,21 @@ export function createTerminalCommandHistory(
     highlight?.dispose();
     highlight = undefined;
     selection = undefined;
+  }
+
+  // xterm automatically removes this decoration when its prompt marker leaves
+  // scrollback or is disposed by prune/clear. Keep navigation independent.
+  function markFailedPrompt(marker: IMarker) {
+    const mark = term.registerDecoration({ marker, layer: "bottom" });
+    if (!mark) return;
+    if (failureMarks.size >= maxFailureMarks) failureMarks.values().next().value?.dispose();
+    failureMarks.add(mark);
+    mark.onDispose(() => failureMarks.delete(mark));
+    const paint = mark.onRender(element => {
+      element.classList.add("terminal-command-failure");
+      element.setAttribute("aria-hidden", "true");
+      paint.dispose();
+    });
   }
 
   function extractRowSlice(
@@ -379,7 +397,8 @@ export function createTerminalCommandHistory(
       id: command.id,
       seq: command.seq,
       commandText: command.commandText,
-      cwd: command.startCwd ?? command.segments[0]?.cwd,
+      // Later OSC 7 reports locate output segments, never the command's origin.
+      cwd: command.startCwd,
       exitCode: command.exitCode,
       startedAt: command.startedAt,
       finishedAt: command.finishedAt,
@@ -409,7 +428,7 @@ export function createTerminalCommandHistory(
       const segments: Segment[] = start ? [{ start, cwd }] : [];
       nextSeq += 1;
       running = {
-        id: `g${generation}:c${nextSeq}`,
+        id: `${historyId}:c${nextSeq}`,
         seq: nextSeq,
         prompt,
         start,
@@ -439,6 +458,7 @@ export function createTerminalCommandHistory(
         }
         lastCompleted = { ...running, start: running.start, end, exitCode: status, finishedAt };
         completed.push(lastCompleted);
+        if (status && running.prompt && !running.prompt.isDisposed) markFailedPrompt(running.prompt);
       } else {
         // Keep metadata record even when alternate screen discarded output so failure remains visible.
         const record: Completed = {
@@ -621,7 +641,6 @@ export function createTerminalCommandHistory(
       for (const command of completed.splice(0)) disposeMarkers(command, command.end);
       firstLiveIndex = 0;
       lastCompleted = undefined;
-      generation += 1;
       resetNavigation();
       if (!options?.silent) onHistoryChange?.();
     },
@@ -664,6 +683,13 @@ export function createTerminalCommandHistory(
       return completed.map(summarize);
     },
     commandAtRow,
+    commandForSelection() {
+      const selection = term.getSelectionPosition?.();
+      if (!selection) return;
+      const first = commandAtRow(selection.start.y);
+      const endRow = selection.end.x === 0 ? selection.end.y - 1 : selection.end.y;
+      if (first && first.id === commandAtRow(endRow)?.id) return first;
+    },
     readCommandOutput,
     canCopy: () => Boolean(latestRange()),
     copyLastOutput() {

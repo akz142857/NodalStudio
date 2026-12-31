@@ -325,6 +325,7 @@ fn validate_agent_recovery(
         || !same_ssh_endpoint(previous, profile)
         || previous.tunnels != profile.tunnels
         || previous.auto_reconnect != profile.auto_reconnect
+        || previous.auto_reconnect_shell != profile.auto_reconnect_shell
         || previous.known_hosts_path != profile.known_hosts_path
     {
         return Err("retryHostChanged".into());
@@ -508,6 +509,7 @@ pub(crate) async fn ops_duplicate_host(
         copy.name = format!("{} (Copy)", copy.name);
         copy.pinned = false;
         copy.auto_connect_tunnels = false;
+        copy.auto_reconnect_shell = false;
         copy.has_saved_secret = false;
         copy.credential_needs_rebind = false;
         for rule in &mut copy.tunnels {
@@ -768,6 +770,7 @@ mod tests {
             pinned: false,
             auto_connect_tunnels: false,
             auto_reconnect: true,
+            auto_reconnect_shell: false,
             notify_on_status_change: false,
             remote_shell_integration: super::catalog::RemoteShellIntegration::Off,
             tunnels: vec![
@@ -794,6 +797,37 @@ mod tests {
             ],
             has_saved_secret: false,
             credential_needs_rebind: false,
+        }
+    }
+
+    #[test]
+    fn interactive_reconnect_requires_a_separate_local_opt_in() {
+        let mut legacy = serde_json::to_value(sample_host()).unwrap();
+        legacy.as_object_mut().unwrap().remove("autoReconnectShell");
+        let mut host: SshHostProfile = serde_json::from_value(legacy).unwrap();
+        assert!(host.auto_reconnect);
+        assert!(!host.auto_reconnect_shell);
+        host.auto_reconnect_shell = true;
+        host.auto_reconnect = false;
+        let saved: SshHostProfile =
+            serde_json::from_value(serde_json::to_value(&host).unwrap()).unwrap();
+        assert!(saved.auto_reconnect_shell);
+        assert!(!saved.auto_reconnect);
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let mut catalog = OpsCatalog::default();
+            let imported = catalog
+                .upsert_synced_host_safe(host.clone(), false, false)
+                .unwrap();
+            assert!(!imported.auto_reconnect_shell);
+            catalog.upsert_host(host.clone()).unwrap();
+            let preserved = catalog
+                .upsert_synced_host_safe(imported, false, false)
+                .unwrap();
+            assert!(preserved.auto_reconnect_shell);
+            host.port = 2222;
+            let changed = catalog.upsert_synced_host_safe(host, false, false).unwrap();
+            assert!(!changed.auto_reconnect_shell);
         }
     }
 

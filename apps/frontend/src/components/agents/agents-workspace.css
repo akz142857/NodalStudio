@@ -6252,6 +6252,15 @@ a.agents-user-brief-ref:hover {
   padding: 0 8px 8px;
 }
 
+.agents-terminal-evidence-origin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  margin-block-end: 4px;
+}
+
 .agents-composer-attachment-editor {
   box-sizing: border-box;
   width: 100%;
@@ -7807,6 +7816,7 @@ a.agents-user-brief-ref:hover {
 .agents-handoff-target > svg { flex: none; color: var(--ds-secondary); }
 .agents-handoff-target code,
 .agents-handoff-target small,
+.agents-composer-attachment-preview small,
 .agents-handoff-evidence small {
   display: block;
   color: var(--ds-secondary);

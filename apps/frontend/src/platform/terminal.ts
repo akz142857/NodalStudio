@@ -185,6 +185,13 @@ export interface TerminalInlineAiInput {
   selection?: string;
 }
 
+export interface TerminalInlineAiPreview {
+  origin: string;
+  model: string;
+  userPrompt: string;
+  reviewKey: string;
+}
+
 export interface TerminalInlineAiSuggestion {
   command: string;
   explanation: string;
@@ -254,7 +261,8 @@ export interface TerminalPlatform {
   sessionForwards?: SessionForwardPlatform;
   discoverRemotePorts?: (sessionId: string) => Promise<RemoteListeningPort[]>;
   measureSshRtt?: (sessionId: string) => Promise<SshRttSnapshot>;
-  suggestInlineAiCommand?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiSuggestion>;
+  previewInlineAiCommand?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiPreview>;
+  suggestInlineAiCommand?: (input: TerminalInlineAiInput, reviewKey: string) => Promise<TerminalInlineAiSuggestion>;
   remoteTransfers?: TerminalRemoteTransferPlatform;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;

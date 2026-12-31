@@ -1,13 +1,13 @@
 import { useMemo, useRef, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import { clampSplitRatio, computeSplitLayout } from "./terminal-tree";
-import type { SplitNode } from "./terminal-types";
+import type { TerminalSessionTab, TerminalTabModel } from "./terminal-types";
 
 export interface TerminalSplitTreeProps {
-  node: SplitNode;
-  zoomedPaneId?: string;
-  renderPane: (paneId: string) => ReactNode;
-  onRatioChange: (splitId: string, ratio: number) => void;
+  tabs: TerminalTabModel[];
+  activeTabId?: string;
+  renderPane: (paneId: string, tab: TerminalSessionTab) => ReactNode;
+  onRatioChange: (tabId: string, splitId: string, ratio: number) => void;
 }
 
 /**
@@ -16,8 +16,8 @@ export interface TerminalSplitTreeProps {
  * live PTY sessions and xterm buffers are never unmounted or restarted.
  */
 export function TerminalSplitTree({
-  node,
-  zoomedPaneId,
+  tabs,
+  activeTabId,
   renderPane,
   onRatioChange,
 }: TerminalSplitTreeProps) {
@@ -30,25 +30,30 @@ export function TerminalSplitTree({
     pending?: number;
   } | undefined>(undefined);
 
-  const layout = useMemo(() => computeSplitLayout(node), [node]);
-  const sortedPanes = useMemo(
-    () => [...layout.panes].sort((a, b) => a.paneId.localeCompare(b.paneId)),
-    [layout.panes],
-  );
+  // The canvas owns the panes across *all* tabs. Moving a pane into a grid
+  // changes its geometry and callbacks only. Unmount still means close the PTY.
+  const layouts = useMemo(() => tabs.flatMap((tab) =>
+    tab.kind === "terminal" ? [{ tab, ...computeSplitLayout(tab.root) }] : [],
+  ), [tabs]);
+  const sortedPanes = useMemo(() => layouts.flatMap(({ tab, panes }) =>
+    panes.map(rect => ({ tab, rect })),
+  ).sort((a, b) => a.rect.paneId.localeCompare(b.rect.paneId)), [layouts]);
+  const activeLayout = layouts.find(({ tab }) => tab.id === activeTabId);
 
   return (
     <div ref={canvasRef} className="terminal-split-canvas">
-      {sortedPanes.map((rect) => {
+      {sortedPanes.map(({ tab, rect }) => {
+        const { zoomedPaneId } = tab;
         const isZoomed = zoomedPaneId === rect.paneId;
-        const hiddenByZoom = Boolean(zoomedPaneId && !isZoomed);
+        const hidden = tab.id !== activeTabId || Boolean(zoomedPaneId && !isZoomed);
         return (
           <div
             key={rect.paneId}
             className="terminal-split-pane-box"
             data-pane-id={rect.paneId}
-            hidden={hiddenByZoom}
+            hidden={hidden}
             style={
-              hiddenByZoom
+              hidden
                 ? undefined
                 : isZoomed
                   ? { left: "0%", top: "0%", width: "100%", height: "100%" }
@@ -60,13 +65,13 @@ export function TerminalSplitTree({
                     }
             }
           >
-            {renderPane(rect.paneId)}
+            {renderPane(rect.paneId, tab)}
           </div>
         );
       })}
 
-      {!zoomedPaneId &&
-        layout.dividers.map((divider) => {
+      {activeLayout && !activeLayout.tab.zoomedPaneId &&
+        activeLayout.dividers.map((divider) => {
           const isHorizontal = divider.direction === "horizontal";
           return (
             <div
@@ -93,7 +98,7 @@ export function TerminalSplitTree({
                       width: `${divider.width * 100}%`,
                     }
               }
-              onDoubleClick={() => onRatioChange(divider.splitId, 0.5)}
+              onDoubleClick={() => onRatioChange(activeLayout.tab.id, divider.splitId, 0.5)}
               onPointerDown={(event) => {
                 if (event.button !== 0 || event.isPrimary === false) return;
                 event.preventDefault();
@@ -130,7 +135,7 @@ export function TerminalSplitTree({
                   active.frame = requestAnimationFrame(() => {
                     active.frame = 0;
                     if (active.pending !== undefined) {
-                      onRatioChange(divider.splitId, active.pending);
+                      onRatioChange(activeLayout.tab.id, divider.splitId, active.pending);
                     }
                   });
                 }
@@ -142,7 +147,7 @@ export function TerminalSplitTree({
                 }
                 if (active.frame) cancelAnimationFrame(active.frame);
                 if (active.pending !== undefined) {
-                  onRatioChange(divider.splitId, active.pending);
+                  onRatioChange(activeLayout.tab.id, divider.splitId, active.pending);
                 }
                 dragRef.current = undefined;
                 delete event.currentTarget.dataset.resizing;
@@ -151,19 +156,19 @@ export function TerminalSplitTree({
                 const step = 0.05;
                 if (isHorizontal && event.key === "ArrowLeft") {
                   event.preventDefault();
-                  onRatioChange(divider.splitId, clampSplitRatio(divider.ratio - step));
+                  onRatioChange(activeLayout.tab.id, divider.splitId, clampSplitRatio(divider.ratio - step));
                 } else if (isHorizontal && event.key === "ArrowRight") {
                   event.preventDefault();
-                  onRatioChange(divider.splitId, clampSplitRatio(divider.ratio + step));
+                  onRatioChange(activeLayout.tab.id, divider.splitId, clampSplitRatio(divider.ratio + step));
                 } else if (!isHorizontal && event.key === "ArrowUp") {
                   event.preventDefault();
-                  onRatioChange(divider.splitId, clampSplitRatio(divider.ratio - step));
+                  onRatioChange(activeLayout.tab.id, divider.splitId, clampSplitRatio(divider.ratio - step));
                 } else if (!isHorizontal && event.key === "ArrowDown") {
                   event.preventDefault();
-                  onRatioChange(divider.splitId, clampSplitRatio(divider.ratio + step));
+                  onRatioChange(activeLayout.tab.id, divider.splitId, clampSplitRatio(divider.ratio + step));
                 } else if (event.key === "Home") {
                   event.preventDefault();
-                  onRatioChange(divider.splitId, 0.5);
+                  onRatioChange(activeLayout.tab.id, divider.splitId, 0.5);
                 }
               }}
             />

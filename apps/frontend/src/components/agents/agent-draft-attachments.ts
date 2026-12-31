@@ -15,6 +15,9 @@ export interface TerminalEvidenceMeta {
   commandText?: string;
   cwd?: string;
   isRemote?: boolean;
+  /** Local review only. The model receives the transport, never this alias. */
+  sshHostName?: string;
+  startedAt?: string;
   exitCode?: number;
   capturedAt: string;
 }
@@ -77,8 +80,12 @@ export type AgentDraftAttachment =
       meta: BrowserEvidenceAttachmentMeta;
     };
 
+type TerminalAttachment = Extract<AgentDraftAttachment, { kind: "terminal_command" | "terminal_selection" }>;
+
 export interface TerminalAgentHandoffPayload {
-  attachment?: Extract<AgentDraftAttachment, { kind: "terminal_command" | "terminal_selection" }>;
+  attachment?: TerminalAttachment;
+  /** A selected range can have a different origin from the latest error. */
+  additionalAttachment?: TerminalAttachment;
   prompt: string;
   notice?: string;
   switchToWorkspace?: boolean;
@@ -231,10 +238,12 @@ export function buildTerminalAttachment(input: {
   commandText?: string;
   cwd?: string;
   isRemote?: boolean;
+  sshHostName?: string;
+  startedAt?: number;
   exitCode?: number;
   titleFallback: string;
   preTruncated?: boolean;
-}): Extract<AgentDraftAttachment, { kind: "terminal_command" | "terminal_selection" }> {
+}): TerminalAttachment {
   // Always strip control chars and redact secrets BEFORE clipping so keys/tokens
   // spanning the omitted middle can never escape redaction.
   const cleanedRaw = stripTerminalControlChars(input.rawText);
@@ -271,6 +280,9 @@ export function buildTerminalAttachment(input: {
       commandText: safeCommandText,
       cwd: redactedCwd?.text,
       isRemote: input.isRemote,
+      sshHostName: input.isRemote && input.sshHostName
+        ? stripTerminalControlChars(input.sshHostName).trim().replace(/\s+/gu, " ") : undefined,
+      startedAt: input.startedAt === undefined ? undefined : new Date(input.startedAt).toISOString(),
       exitCode: input.exitCode,
       capturedAt: new Date().toISOString(),
     },
@@ -282,11 +294,10 @@ export function formatAttachmentsForPrompt(attachments: readonly AgentDraftAttac
   const sections: string[] = [];
   for (const item of attachments) {
     if (item.kind === "terminal_command" || item.kind === "terminal_selection") {
-      const metaParts: string[] = [];
+      const metaParts = [item.meta.isRemote ? "Source: SSH (remote)" : "Source: local shell"];
       if (item.meta.commandText) metaParts.push(`Command: ${inlineEvidence(item.meta.commandText)}`);
-      if (item.meta.cwd) {
-        metaParts.push(`${item.meta.isRemote ? "Remote Directory" : "Directory"}: ${inlineEvidence(item.meta.cwd)}`);
-      }
+      metaParts.push(`${item.meta.isRemote ? "Remote Directory" : "Directory"}: ${item.meta.cwd ? inlineEvidence(item.meta.cwd) : "unknown"}`);
+      if (item.meta.startedAt) metaParts.push(`Started: ${item.meta.startedAt}`);
       if (item.meta.exitCode !== undefined) metaParts.push(`Exit code: \`${item.meta.exitCode}\``);
       if (item.redactedCount > 0) metaParts.push(`Redacted secrets: ${item.redactedCount}`);
       const metaLine = metaParts.length > 0 ? `${metaParts.join(" · ")}\n\n` : "";

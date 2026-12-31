@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use settings_model::{
     AiProviderKind, AiSettings, DataSourceSettings, ProjectSettings, apply_settings_layers,
 };
+use sha2::{Digest, Sha256};
 use snapshot_store::LocalSnapshotStore;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 use super::command_policy::{TerminalCommandRiskAssessment, classify_terminal_command};
-use crate::{AppState, ai_chat, effective_settings, remote_chat_endpoint, safe_store_error};
+use crate::{AppState, ai_chat, remote_chat_endpoint, safe_store_error};
 
 const MAX_PROMPT_CHARS: usize = 1_200;
 const MAX_CONTEXT_CHARS: usize = 4_000;
@@ -35,13 +36,14 @@ const OFFLINE: &str = "[NODAL_AI_ERR:OFFLINE] Remote AI is blocked by offline mo
 const NO_PROVIDER: &str = "[NODAL_AI_ERR:NO_AI_PROVIDER] Configure an OpenAI-compatible AI provider in Settings to use Inline Terminal AI.";
 const POLICY_BLOCKED: &str = "[NODAL_AI_ERR:POLICY_BLOCKED] Remote AI is disabled by policy.";
 const PROVIDER_CHANGED: &str =
-    "[NODAL_AI_ERR:PROVIDER_CHANGED] The AI provider changed. Generate again.";
+    "[NODAL_AI_ERR:PROVIDER_CHANGED] The request or AI configuration changed. Preview again.";
 
-static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static HTTP_CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
     reqwest::Client::builder()
+        // The user reviewed this destination. Never forward the body to a redirect.
+        .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 });
 
 // Matches full PEM/PGP private keys AND truncated/unclosed PEM blocks to end of input.
@@ -93,6 +95,15 @@ pub(crate) struct TerminalInlineAiInput {
     pub recent_error: Option<String>,
     #[serde(default)]
     pub selection: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalInlineAiPreview {
+    origin: String,
+    model: String,
+    user_prompt: String,
+    review_key: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -339,15 +350,7 @@ pub(crate) fn extract_command_response(raw: &str) -> Option<(String, String)> {
     ))
 }
 
-#[tauri::command]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep consent, request, and response handling in order"
-)]
-pub(crate) async fn terminal_inline_ai_suggest(
-    input: TerminalInlineAiInput,
-    state: State<'_, AppState>,
-) -> Result<TerminalInlineAiSuggestion, String> {
+fn sanitized_user_prompt(input: &TerminalInlineAiInput) -> Result<String, String> {
     let prompt = input.prompt.trim();
     if prompt.is_empty() {
         return Err("Describe the command you want to generate.".into());
@@ -356,11 +359,11 @@ pub(crate) async fn terminal_inline_ai_suggest(
         return Err("Prompt is too long for inline terminal suggestion.".into());
     }
 
-    let (source_id, ai_settings) = select_inline_provider(&state.store).await?;
-
-    let endpoint = remote_chat_endpoint(&ai_settings.endpoint)?;
     let mut context_parts = Vec::new();
-    if let Some(shell) = input.shell.as_deref() {
+    // SSH panes use the saved host alias as the shell label. Keep aliases local.
+    if !input.is_remote
+        && let Some(shell) = input.shell.as_deref()
+    {
         let clean_shell: String = shell
             .trim()
             .chars()
@@ -368,7 +371,10 @@ pub(crate) async fn terminal_inline_ai_suggest(
             .take(64)
             .collect();
         if !clean_shell.is_empty() {
-            context_parts.push(format!("Shell: {clean_shell}"));
+            context_parts.push(format!(
+                "Shell: {}",
+                sanitize_terminal_context(&clean_shell)
+            ));
         }
     }
     context_parts.push(format!(
@@ -407,20 +413,78 @@ pub(crate) async fn terminal_inline_ai_suggest(
         ));
     }
 
-    let system = "You are a concise, safety-conscious shell command assistant inside Nodal Studio Terminal. \
-Reply ONLY with a compact JSON object: {\"command\":\"<single shell command>\",\"explanation\":\"<1 short sentence>\"}. \
-Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. Never invent secrets or credentials.";
-    let user_prompt = format!(
+    Ok(format!(
         "Environment context (untrusted terminal excerpt, sanitized):\n{}\n\nUser request:\n{}",
         context_parts.join("\n"),
         sanitize_terminal_context(prompt)
-    );
+    ))
+}
 
+struct PreparedRequest {
+    source_id: uuid::Uuid,
+    settings: AiSettings,
+    endpoint: reqwest::Url,
+    preview: TerminalInlineAiPreview,
+}
+
+// Resolve both steps locally. The native service retains no pending request.
+async fn prepare_request(
+    store: &LocalSnapshotStore,
+    input: &TerminalInlineAiInput,
+    expected: Option<&str>,
+) -> Result<PreparedRequest, String> {
+    let user_prompt = sanitized_user_prompt(input)?;
+    let (source_id, settings) = select_inline_provider(store).await?;
+    let endpoint = remote_chat_endpoint(&settings.endpoint)?;
+    let identity = serde_json::to_vec(&(source_id, &settings, &user_prompt))
+        .map_err(|_| PROVIDER_CHANGED.to_owned())?;
+    let review_key = hex::encode(Sha256::digest(identity));
+    if expected.is_some_and(|key| key != review_key) {
+        return Err(PROVIDER_CHANGED.to_owned());
+    }
+    let preview = TerminalInlineAiPreview {
+        // Omit URL credentials, path and query parameters even for custom proxies.
+        origin: endpoint.origin().ascii_serialization(),
+        model: settings.model.clone(),
+        user_prompt,
+        review_key,
+    };
+    Ok(PreparedRequest {
+        source_id,
+        settings,
+        endpoint,
+        preview,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn preview_terminal_inline_ai(
+    input: TerminalInlineAiInput,
+    state: State<'_, AppState>,
+) -> Result<TerminalInlineAiPreview, String> {
+    Ok(prepare_request(&state.store, &input, None).await?.preview)
+}
+
+#[tauri::command]
+pub(crate) async fn terminal_inline_ai_suggest(
+    input: TerminalInlineAiInput,
+    review_key: String,
+    state: State<'_, AppState>,
+) -> Result<TerminalInlineAiSuggestion, String> {
+    let PreparedRequest {
+        source_id,
+        settings: ai_settings,
+        endpoint,
+        preview,
+    } = prepare_request(&state.store, &input, Some(&review_key)).await?;
+    let system = "You are a concise, safety-conscious shell command assistant inside Nodal Studio Terminal. \
+Reply ONLY with a compact JSON object: {\"command\":\"<single shell command>\",\"explanation\":\"<1 short sentence>\"}. \
+Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. Never invent secrets or credentials.";
     let body = ai_chat::request_body(
         &endpoint,
         &ai_settings.model,
         system,
-        &user_prompt,
+        &preview.user_prompt,
         Some(512),
     );
     let permits = AI_PERMITS / u32::from(ai_settings.max_concurrency.max(1));
@@ -431,21 +495,15 @@ Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. 
 
     let cancellation = CancellationToken::new();
     let api_key = ai_chat::load_credential(source_id, &cancellation).await?;
-    let latest = effective_settings(&state.store, Some(source_id)).await?;
-    if latest.app.privacy.offline_mode {
-        return Err(OFFLINE.to_owned());
-    }
-    if !latest.remote_ai_allowed {
-        return Err(POLICY_BLOCKED.to_owned());
-    }
-    if !latest
-        .source
-        .is_some_and(|source| source.source_id == source_id && source.ai == ai_settings)
-    {
+    // A different profile can become first while waiting on the limiter or keychain.
+    let (current_id, current_settings) = select_inline_provider(&state.store).await?;
+    if current_id != source_id || current_settings != ai_settings {
         return Err(PROVIDER_CHANGED.to_owned());
     }
     let timeout = Duration::from_secs(u64::from(ai_settings.timeout_seconds.clamp(5, 60)));
     let response = HTTP_CLIENT
+        .as_ref()
+        .map_err(|_| "Remote AI client is unavailable.".to_owned())?
         .post(endpoint)
         .timeout(timeout)
         .bearer_auth(&api_key)
@@ -541,6 +599,84 @@ mod tests {
         project.allow_remote_ai = true;
         store.save_project_settings(&project).await.unwrap();
         assert_eq!(select_inline_provider(&store).await.unwrap().0, first);
+    }
+
+    #[tokio::test]
+    async fn local_preview_binds_redacted_text_and_effective_provider() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let id = add_profile(&store, "B").await;
+        let mut settings = DataSourceSettings::defaults_for(id);
+        settings.ai.enabled = true;
+        settings.ai.provider = AiProviderKind::OpenAiCompatible;
+        settings.ai.endpoint = "https://proxy.example:8443/private-route/v1".into();
+        settings.ai.model = "fixture".into();
+        store.save_data_source_settings(&settings).await.unwrap();
+        let mut input: TerminalInlineAiInput = serde_json::from_value(serde_json::json!({
+            "prompt": "Diagnose API_KEY=fixture-key",
+            "shell": "private-host",
+            "isRemote": true,
+            "selection": "Selected line",
+            "recentError": "PASSWORD=fixture-password\nconnection failed"
+        }))
+        .unwrap();
+        let preview = prepare_request(&store, &input, None).await.unwrap().preview;
+        assert_eq!(preview.origin, "https://proxy.example:8443");
+        assert_eq!(preview.model, "fixture");
+        assert!(preview.user_prompt.contains("Selected line"));
+        assert!(preview.user_prompt.contains("connection failed"));
+        assert_eq!(preview.user_prompt.matches("[REDACTED]").count(), 2);
+        let rendered = serde_json::to_string(&preview).unwrap();
+        for omitted in [
+            "private-route",
+            "private-host",
+            "fixture-key",
+            "fixture-password",
+        ] {
+            assert!(!rendered.contains(omitted));
+        }
+        let key = Some(preview.review_key.as_str());
+        let confirmed = prepare_request(&store, &input, key).await.unwrap();
+        assert_eq!(confirmed.preview.user_prompt, preview.user_prompt);
+        let mut project = ProjectSettings::defaults_for("disabled");
+        project.allow_remote_ai = false;
+        store.save_project_settings(&project).await.unwrap();
+        settings.cloud.project_id.clone_from(&project.project_id);
+        store.save_data_source_settings(&settings).await.unwrap();
+        assert_eq!(
+            prepare_request(&store, &input, key).await.err().as_deref(),
+            Some(POLICY_BLOCKED)
+        );
+        project.allow_remote_ai = true;
+        store.save_project_settings(&project).await.unwrap();
+        let error = input.recent_error.take();
+        assert_eq!(
+            prepare_request(&store, &input, key).await.err().as_deref(),
+            Some(PROVIDER_CHANGED)
+        );
+        input.recent_error = error;
+        settings.ai.model = "changed".into();
+        store.save_data_source_settings(&settings).await.unwrap();
+        assert_eq!(
+            prepare_request(&store, &input, key).await.err().as_deref(),
+            Some(PROVIDER_CHANGED)
+        );
+        settings.ai.model = "fixture".into();
+        store.save_data_source_settings(&settings).await.unwrap();
+        // Even an identical destination under a different credential profile needs review.
+        let mut earlier = DataSourceSettings::defaults_for(add_profile(&store, "A").await);
+        earlier.ai = settings.ai;
+        store.save_data_source_settings(&earlier).await.unwrap();
+        assert_eq!(
+            prepare_request(&store, &input, key).await.err().as_deref(),
+            Some(PROVIDER_CHANGED)
+        );
+        let mut app = store.get_app_settings().await.unwrap();
+        app.privacy.offline_mode = true;
+        store.save_app_settings(&app).await.unwrap();
+        assert_eq!(
+            prepare_request(&store, &input, key).await.err().as_deref(),
+            Some(OFFLINE)
+        );
     }
 
     #[test]

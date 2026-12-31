@@ -10,9 +10,10 @@ import type { SessionForwardPlatform, TerminalPlatform, TerminalRemoteDrop, Term
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
+import { TerminalQuickDrawer } from "./TerminalQuickDrawer";
 import { TerminalWorkspace } from "./TerminalWorkspace";
 import type { TerminalWorkspaceProps } from "./TerminalWorkspace";
-import { clearSavedTerminalWorkspaceLayout } from "./terminal-persistence";
+import { clearSavedTerminalWorkspaceLayout, loadTerminalWorkspaceLayout } from "./terminal-persistence";
 
 const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
@@ -35,8 +36,9 @@ vi.mock("@xterm/xterm", () => {
     unicode = { activeVersion: "6" };
     modes = { bracketedPasteMode: false };
     buffer = {
+      get normal() { return this.active; },
       active: {
-        type: "normal", viewportY: 0, baseY: 0,
+        type: "normal", viewportY: 0, baseY: 0, cursorX: 0, cursorY: 0, length: 1,
         getLine: (row: number) => row === 0 && terminalMenuFixture.screen
           ? { length: 0, isWrapped: false, translateToString: () => terminalMenuFixture.line }
           : undefined,
@@ -168,7 +170,7 @@ function createMockTerminalApi() {
   return { api, listeners, mocks: { spawn, kill, getCwd, write, ack } };
 }
 
-function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "opsApi" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings" | "tabSelectorRef" | "showShortcutBadges"> & { visible?: boolean }) {
+function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "opsApi" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings" | "tabSelectorRef" | "showShortcutBadges" | "openRequest" | "onConsumeOpenRequest"> & { visible?: boolean }) {
   const i18n = useI18n("en");
   return (
     <I18nProvider value={i18n}>
@@ -203,6 +205,105 @@ afterEach(() => {
 });
 
 describe("TerminalWorkspace", () => {
+  it("supports Find in the quick drawer and only offers actions for this session", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const expand = vi.fn();
+    function Drawer() {
+      return <I18nProvider value={useI18n("en")}>
+        <TerminalQuickDrawer api={api} visible onClose={vi.fn()} onExpandToTerminalMode={expand} />
+      </I18nProvider>;
+    }
+    const { container } = render(<Drawer />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+    fireEvent.contextMenu(container.querySelector(".terminal-xterm-host")!);
+    expect(screen.queryByRole("menuitem", { name: /Split Right|Split Down|Change Title/ })).toBeNull();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Find in terminal/i }));
+    const search = await screen.findByRole("searchbox");
+    await waitFor(() => expect(search).toHaveFocus());
+    fireEvent.change(search, { target: { value: "error" } });
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Find in terminal" }));
+    expect(screen.getByRole("searchbox")).toHaveValue("error");
+    expect(expand).not.toHaveBeenCalled();
+    expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it.each([2, 4, 16])("tiles %i live terminals without killing, respawning or redirecting input", async (count) => {
+    const { api, mocks } = createMockTerminalApi();
+    const { container, unmount } = render(<Harness api={api} />);
+    const add = await screen.findByRole("button", { name: "New Terminal" });
+    for (let i = 1; i < count; i++) fireEvent.click(add);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(count));
+    const hosts = Array.from(container.querySelectorAll(".terminal-xterm-host"));
+    const active = container.querySelector(".terminal-split-pane-box:not([hidden]) .terminal-xterm-host");
+    fireEvent.click(screen.getByRole("button", { name: "Tile Open Terminals into Grid" }));
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(mocks.kill).not.toHaveBeenCalled();
+    expect(mocks.spawn).toHaveBeenCalledTimes(count);
+    expect(terminalInput).toHaveLength(count);
+    for (const host of hosts) expect(host).toBeVisible();
+    expect(active?.closest(".terminal-pane")).toHaveAttribute("data-active", "true");
+    act(() => terminalInput.forEach((input, i) => input(String(i))));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(count));
+    expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)])).toEqual(
+      Array.from({ length: count }, (_, i) => [`session-${i + 1}`, String(i)]),
+    );
+    unmount();
+    expect(mocks.kill).toHaveBeenCalledTimes(count);
+  });
+
+  it("offers the same live grid action in the compact toolbar", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const size = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(640);
+    try {
+      render(<Harness api={api} />);
+      fireEvent.click(await screen.findByRole("button", { name: "New Terminal" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+      fireEvent.click(screen.getByRole("button", { name: "More terminal actions" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Tile Open Terminals into Grid" }));
+      expect(screen.getAllByRole("tab")).toHaveLength(1);
+      expect(mocks.spawn).toHaveBeenCalledTimes(2);
+      expect(mocks.kill).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Split terminal" }));
+      expect(screen.getByRole("menuitem", { name: /Split Down/ })).toBeEnabled();
+      expect(screen.getByRole("menuitem", { name: "Split Right" })).toBeEnabled();
+    } finally {
+      size.mockRestore();
+    }
+  });
+
+  it.each(["request", "event"])("restores before a cold external open via %s and saves both tabs", async (source) => {
+    const origin = createMockTerminalApi();
+    const initial = render(<Harness api={origin.api} />);
+    fireEvent.contextMenu(await screen.findByRole("tab"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Pin Tab/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+    await waitFor(() => expect(origin.mocks.spawn).toHaveBeenCalledTimes(2));
+    fireEvent(window, new Event("pagehide"));
+    const saved = loadTerminalWorkspaceLayout()!.tabs[0];
+    initial.unmount();
+    const { api, mocks } = createMockTerminalApi();
+    const request = { id: 42, cwd: "/external", title: "From Code" };
+    const props = { api, openRequest: source === "request" ? request : undefined, onConsumeOpenRequest: vi.fn() };
+    const view = render(<Harness {...props} visible={source === "request"} />);
+    if (source === "event") {
+      fireEvent(window, new CustomEvent("nodalstudio:terminal-open-at", { detail: request }));
+    }
+    view.rerender(<Harness {...props} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    expect(mocks.spawn.mock.calls[0][0].cwd).toBe(request.cwd);
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getByRole("tab", { selected: true })).toHaveTextContent(request.title);
+    expect(props.onConsumeOpenRequest).toHaveBeenCalledTimes(source === "request" ? 1 : 0);
+    fireEvent(window, new Event("pagehide"));
+    const layout = loadTerminalWorkspaceLayout()!;
+    expect(layout.tabs.map(tab => tab.id)).toEqual([saved.id, layout.activeTabId]);
+    expect(layout.tabs[0]).toMatchObject({ pinned: true, root: saved.root, activePaneId: saved.activePaneId });
+    expect(Object.keys(layout.panes)).toHaveLength(3);
+    expect(layout.panes[saved.activePaneId].sessionId).toBeUndefined();
+  });
+
   it("resizes session details from the right and remembers the width when reopened", () => {
     const { api } = createMockTerminalApi();
     const onCloseDetails = vi.fn();
@@ -2467,6 +2568,159 @@ paths:
       expect(screen.queryByText("Press ⌘W again to close pinned tab")).toBeNull();
     } finally {
       platform.mockRestore();
+    }
+  });
+
+  it("saves interactive SSH reconnect separately from tunnel retries", async () => {
+    const { api, opsApi, saveHost } = createSshFixture();
+    const catalog = await opsApi.getCatalog();
+    catalog.hosts[0].autoReconnect = true;
+    opsApi.getCatalog = vi.fn().mockResolvedValue(catalog);
+    render(<Harness api={api} opsApi={opsApi} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for HomeMini" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Edit Host & Tunnels/ }));
+    const editor = within(screen.getByRole("dialog", { name: "Edit SSH Host" }));
+    fireEvent.click(editor.getByRole("tab", { name: "Behavior" }));
+    const tunnel = editor.getByRole("checkbox", { name: /Auto-reconnect tunnels/ });
+    const shell = editor.getByRole("checkbox", { name: /Reconnect interactive SSH/ });
+    expect(tunnel).toBeChecked();
+    expect(shell).not.toBeChecked();
+    fireEvent.click(shell);
+    expect(tunnel).toBeChecked();
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saveHost).toHaveBeenCalledOnce());
+    expect(saveHost.mock.calls[0][0].profile).toMatchObject({ autoReconnect: true, autoReconnectShell: true });
+  });
+
+  async function launchSshForReconnect(autoReconnectShell?: boolean) {
+    const fixture = createSshFixture();
+    const { api, opsApi, listeners } = fixture;
+    const catalog = await opsApi.getCatalog();
+    catalog.hosts[0].autoReconnect = true;
+    catalog.hosts[0].autoReconnectShell = autoReconnectShell;
+    opsApi.getCatalog = vi.fn().mockResolvedValue(catalog);
+    const copy = vi.fn().mockResolvedValue(undefined);
+    api.writeClipboardText = copy;
+    render(<Harness api={api} opsApi={opsApi} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
+    await waitFor(() => expect(listeners.has("ssh-home-1")).toBe(true));
+    return { ...fixture, copy, emit: listeners.get("ssh-home-1")! };
+  }
+
+  it.each([
+    [undefined, true, "network", 255],
+    [false, true, "network", 255],
+    [true, false, "network", 255],
+    [true, true, "exitCode", 255],
+    [true, true, "exitCode", 42],
+    [true, true, "auth", 255],
+    [true, true, "hostKey", 255],
+    [true, true, "offline", 255],
+    [true, true, "signal", 255],
+  ] as const)("requires SSH shell opt-in, prior login and a confirmed drop (%s, %s, %s, %s)", async (optIn, active, reason, exitCode) => {
+    const { emit, listeners } = await launchSshForReconnect(optIn);
+    act(() => {
+      if (active) emit({ kind: "connectionState", state: "active" });
+      else emit({ kind: "data", bytes: [65] });
+      emit({ kind: "connectionState", state: "linkDown", reason });
+      emit({ kind: "exit", exitCode });
+    });
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Cancel reconnect" })).toBeNull();
+    act(() => { window.dispatchEvent(new Event("online")); });
+    expect(listeners.has("ssh-home-2")).toBe(false);
+  });
+
+  it("opens one fresh SSH shell after going back online and keeps a read-only tail without replaying input", async () => {
+    Object.assign(terminalMenuFixture, { screen: true, line: "last line before loss" });
+    const { copy, emit, listeners, mocks } = await launchSshForReconnect(true);
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+    vi.useFakeTimers();
+    try {
+      const oldInput = terminalInput.at(-1)!;
+      let finish!: () => void;
+      mocks.write.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+      act(() => {
+        emit({ kind: "connectionState", state: "active" });
+        oldInput("pending");
+        oldInput("\r");
+        online.mockReturnValue(false);
+        window.dispatchEvent(new Event("offline"));
+        emit({ kind: "connectionState", state: "linkDown", reason: "exitCode" });
+        emit({ kind: "exit", exitCode: 255 });
+      });
+      expect(screen.getByText(/Waiting up to 30 seconds/)).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(4_000));
+      expect(listeners.has("ssh-home-2")).toBe(false);
+      online.mockReturnValue(true);
+      act(() => { window.dispatchEvent(new Event("online")); });
+      expect(screen.getByText(/Opening a new SSH shell in 3s/)).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+      expect(listeners.has("ssh-home-2")).toBe(true);
+      await act(() => { finish(); oldInput("discard"); return Promise.resolve(); });
+      expect(mocks.write).toHaveBeenCalledOnce();
+      expect(mocks.write.mock.calls[0][0]).toBe("ssh-home-1");
+      const summary = screen.getByText(/Previous SSH session/);
+      fireEvent.click(summary);
+      expect(screen.getByText("last line before loss")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Copy previous output" }));
+      expect(copy).toHaveBeenCalledWith("last line before loss");
+      terminalMenuFixture.line = "login failed";
+      act(() => {
+        listeners.get("ssh-home-2")!({ kind: "connectionState", state: "linkDown", reason: "auth" });
+        listeners.get("ssh-home-2")!({ kind: "exit", exitCode: 255 });
+      });
+      await act(() => vi.advanceTimersByTimeAsync(35_000));
+      expect(listeners.has("ssh-home-3")).toBe(false);
+      expect(screen.getByText("last line before loss")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Discard previous output" }));
+      expect(screen.queryByText("last line before loss")).toBeNull();
+    } finally {
+      online.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("expires the one-shot SSH reconnect if the device stays offline", async () => {
+    const { emit, listeners } = await launchSshForReconnect(true);
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        emit({ kind: "connectionState", state: "active" });
+        online.mockReturnValue(false);
+        emit({ kind: "connectionState", state: "linkDown", reason: "exitCode" });
+        emit({ kind: "exit", exitCode: 255 });
+      });
+      expect(screen.getByRole("button", { name: "Cancel reconnect" })).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(screen.queryByRole("button", { name: "Cancel reconnect" })).toBeNull();
+      online.mockReturnValue(true);
+      act(() => { window.dispatchEvent(new Event("online")); });
+      await act(() => vi.advanceTimersByTimeAsync(4_000));
+      expect(listeners.has("ssh-home-2")).toBe(false);
+    } finally {
+      online.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a confirmed SSH reconnect without arming it again on an online event", async () => {
+    const { emit, listeners } = await launchSshForReconnect(true);
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        emit({ kind: "connectionState", state: "active" });
+        emit({ kind: "connectionState", state: "linkDown", reason: "network" });
+        emit({ kind: "exit", exitCode: 255 });
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel reconnect" }));
+      act(() => { window.dispatchEvent(new Event("online")); });
+      await act(() => vi.advanceTimersByTimeAsync(35_000));
+      expect(listeners.has("ssh-home-2")).toBe(false);
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
