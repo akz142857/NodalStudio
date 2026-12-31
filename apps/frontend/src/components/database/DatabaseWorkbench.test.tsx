@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
-import { undoDepth } from "@codemirror/commands";
+import { redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import { defaultEffectiveSettings, getPlatform, type DatabaseSnapshot, type DataSourceProfile, type QueryExecutionResult, type SemanticBundle } from "../../platform";
+import type { SchemaDdlReceipt } from "../../platform/schema-ddl";
 import type { SqliteTableData } from "../../platform/sqlite-table";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import { reportSnapshot } from "../../test/schema-report-fixture";
@@ -195,6 +196,82 @@ describe("DatabaseWorkbench", () => {
     expect(within(tablist).getByRole("tab", { name: "AI Canvas" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("keeps the recent writes log local to the current desktop connection", async () => {
+    const list = vi.spyOn(getPlatform(), "listWriteAuditLog").mockResolvedValue([]);
+    const { rerenderWith } = renderWorkbench({ activeProfile, connectionEnvironment: "production" });
+    const audit = screen.getByRole("button", { name: "Recent writes" });
+    const tabbar = audit.closest(".db-workbench-tabbar")!;
+    expect(tabbar).toHaveAttribute("data-connection-environment", "production");
+    expect(tabbar).not.toHaveTextContent("PROD");
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(audit);
+    expect(await screen.findByText(/No local records/)).toBeVisible();
+    expect(list).toHaveBeenCalledWith(activeProfile.id, 500);
+    rerenderWith({ snapshot: { ...reportSnapshot, sourceId: "other" } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    rerenderWith({ historyPreview: true });
+    expect(screen.queryByRole("button", { name: "Recent writes" })).toBeNull();
+    rerenderWith({ runtimeKind: "web" });
+    expect(screen.queryByRole("button", { name: "Recent writes" })).toBeNull();
+    expect(list).toHaveBeenCalledOnce();
+  });
+
+  it("protects a background SQL write against single and batch closes, then links to its exact audit record", async () => {
+    const platform = getPlatform();
+    const sql = "UPDATE public.orders SET total = 1 WHERE id = 1";
+    vi.spyOn(platform, "classifySqlStatement").mockResolvedValue({
+      statementCount: 1, highestRisk: "medium", containsDdl: false, containsMysqlImplicitCommitDdl: false,
+      canRollbackBatch: true, requiresTargetConfirmation: false,
+      statements: [{ index: 0, sql, category: "dmlWithWhere", riskLevel: "medium", reason: "Scoped update", isDdl: false }],
+    });
+    let reject!: (err: Error) => void;
+    const execute = vi.spyOn(platform, "executeWriteSql").mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+    const cancel = vi.spyOn(platform, "cancelQuery");
+    const sourceId = activeProfile.id;
+    const { store } = renderWorkbench({ activeProfile, ddlTarget: {
+      databaseType: "postgreSql", sourceId, host: activeProfile.host, port: activeProfile.port,
+      database: activeProfile.database, username: activeProfile.username, profileUpdatedAt: activeProfile.updatedAt,
+    } });
+    act(() => {
+      store.getState().openSqlTab(sourceId, { title: "Other" });
+      store.getState().openSqlTab(sourceId, { title: "Updating", sql });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /^Review Write/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm & Execute" }));
+    await waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    const checkBlocked = () => {
+      const modal = within(screen.getByRole("dialog", { name: "Database change in progress" }));
+      expect(modal.getByText(/Updating.*finish/)).toBeVisible();
+      expect(modal.queryByRole("button", { name: "Close Anyway" })).toBeNull();
+      fireEvent.click(modal.getByRole("button", { name: "Keep Open" }));
+    };
+    act(() => { window.dispatchEvent(new Event("nodalstudio:database-close-tab")); });
+    checkBlocked();
+    fireEvent.click(screen.getByRole("tab", { name: "Other" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close Updating" }));
+    checkBlocked();
+    for (const name of ["Close Others", "Close to the Right"]) {
+      fireEvent.contextMenu(screen.getByRole("tab", { name: "Other" }).parentElement!);
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+      checkBlocked();
+    }
+    expect(store.getState().stacksBySource[sourceId].tabs).toHaveLength(2);
+    expect(cancel).not.toHaveBeenCalled();
+    const { queryId } = execute.mock.calls[0][0];
+    vi.spyOn(platform, "listWriteAuditLog").mockResolvedValue([
+      { sourceId, id: "entry", summary: "Write SQL on Commerce (1 statement) · " + queryId,
+        executedAt: "2026-12-31T10:10:00Z", operationKind: "writeSql", riskLevel: "medium",
+        durationMs: 1, status: "failed", errorMessage: "Outcome unknown" },
+    ]);
+    await act(() => { reject(new Error("Outcome unknown")); return Promise.resolve(); });
+    fireEvent.click(screen.getByRole("tab", { name: "Updating" }));
+    fireEvent.click(await screen.findByText("Recent writes"));
+    const dialog = within(screen.getByRole("dialog", { name: "Recent writes" }));
+    expect(await dialog.findByText("Outcome unknown")).toBeVisible();
+    expect(dialog.getByText(queryId)).toBeVisible();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
   it("prompts for confirmation before closing a dirty SQL tab", async () => {
     const { store } = renderWorkbench();
     act(() => {
@@ -221,6 +298,32 @@ describe("DatabaseWorkbench", () => {
     const confirmDialog = within(await screen.findByRole("dialog", { name: "Close tab with unsaved changes?" }));
     fireEvent.click(confirmDialog.getByRole("button", { name: "Close Anyway" }));
     expect(within(tablist).queryByRole("tab", { name: "Draft report" })).not.toBeInTheDocument();
+  });
+
+  it.each(["history", "local"])("pauses existing SQL tabs in %s, discards late reads and preserves drafts", async (reason) => {
+    const platform = getPlatform();
+    let finish!: (value: QueryExecutionResult) => void;
+    const run = vi.spyOn(platform, "executeReadonlyQuery").mockImplementationOnce(() => new Promise(resolve => {
+      finish = resolve;
+    })).mockResolvedValue(networkPage("after-return"));
+    const cancel = vi.spyOn(platform, "cancelQuery").mockResolvedValue(true);
+    const { store, rerenderWith } = renderWorkbench();
+    act(() => { store.getState().openSqlTab(snapshotWithView.sourceId, { title: "My draft", sql: "SELECT 1;" }); });
+    const textbox = await screen.findByRole("textbox", { name: "SQL editor" });
+    const execute = () => screen.getByRole("button", { name: /^Run Query/ });
+    fireEvent.click(execute());
+    expect(run).toHaveBeenCalledOnce();
+    rerenderWith({ historyPreview: reason === "history", querySupported: reason === "history", snapshot: { ...snapshotWithView, id: "older" } });
+    expect(execute()).toBeDisabled();
+    expect(cancel).toHaveBeenCalledOnce();
+    fireEvent.keyDown(textbox, { key: "Enter", ctrlKey: true });
+    await act(async () => { finish(networkPage("outdated-row")); await Promise.resolve(); });
+    expect(screen.queryByText("outdated-row")).toBeNull();
+    rerenderWith({});
+    expect(textbox).toHaveTextContent("SELECT 1;");
+    expect(run).toHaveBeenCalledOnce();
+    fireEvent.click(execute());
+    expect(await screen.findByText("after-return")).toBeVisible();
   });
 
   it("keeps SQL editing state and a running query through tab and mode switches", async () => {
@@ -443,6 +546,49 @@ describe("DatabaseWorkbench", () => {
     expect(save.mock.calls[0][0]).toMatchObject({
       version: "schema-v1", changes: [{ kind: "update", identity: { revision: "v1" }, fields: [{ value: { value: "sqlite-draft" } }] }],
     });
+  });
+
+  it.each([
+    ["outcomeUnknown", "Commit outcome unknown.", "Outcome unknown"],
+    ["partialWritePossible", "Operation failed; rollback incomplete or unconfirmed (partial write possible).", "Partial write possible"],
+  ])("links a %s table save to its own audit record without unlocking the draft", async (kind, errorMessage, label) => {
+    const platform = getPlatform();
+    const operationId = "f380aa55-a308-4514-822c-dbed77753687";
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(networkPage());
+    vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE customers"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    const save = vi.spyOn(platform, "saveNetworkTableChanges").mockRejectedValue({ kind, message: "Unconfirmed", operationId });
+    const entry = {
+      sourceId: activeProfile.id, id: operationId, summary: "Table public.customers: +0 / ~1 / -0",
+      executedAt: "2026-12-31T10:10:00Z", operationKind: "networkTableSave", riskLevel: "medium",
+      durationMs: 1, status: "failed", errorMessage,
+    } as const;
+    const list = vi.spyOn(platform, "listWriteAuditLog").mockResolvedValue([{ ...entry, id: "other-entry" }, entry]);
+    const { store, rerenderWith } = renderWorkbench({ activeProfile });
+    act(() => { store.getState().openTableTab(activeProfile.id, "public", "customers"); });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "network-draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Save" }));
+    await screen.findByRole("button", { name: "Refresh to verify" });
+    rerenderWith({ historyPreview: true });
+    rerenderWith({});
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByText("Recent writes"));
+    const dialog = within(screen.getByRole("dialog", { name: "Recent writes" }));
+    expect(await dialog.findByText(label)).toBeVisible();
+    expect(dialog.getByText(operationId)).toBeVisible();
+    expect(dialog.getAllByRole("listitem")).toHaveLength(1);
+    expect(list).toHaveBeenCalledWith(activeProfile.id, 500);
+    fireEvent.click(dialog.getByRole("button", { name: "Close recent writes" }));
+    expect(screen.getByRole("button", { name: /return to draft/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh to verify" }));
+    const resume = screen.getByRole("button", { name: /return to draft/ });
+    await waitFor(() => expect(resume).toBeEnabled());
+    fireEvent.click(resume);
+    expect(screen.getByRole("cell", { name: "network-draft" })).toBeVisible();
+    expect(save).toHaveBeenCalledOnce();
   });
 
   it("protects an unmounted network editor from the close shortcut and restores the rejected draft", async () => {
@@ -908,6 +1054,202 @@ describe("DatabaseWorkbench", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Open database tabs" })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  function openViewDraft(afterInput?: (store: DatabaseWorkbenchProps["store"]) => void) {
+    const ddlTarget = {
+      databaseType: "postgreSql" as const, sourceId: activeProfile.id, database: activeProfile.database,
+      host: activeProfile.host, port: activeProfile.port, username: activeProfile.username, profileUpdatedAt: activeProfile.updatedAt,
+    };
+    const harness = renderWorkbench({ activeProfile, ddlTarget });
+    const key = snapshotWithView.schemas[0].views[0].key;
+    act(() => { harness.store.getState().openObjectTab(activeProfile.id, key, { showDefinition: true }); });
+    const editor = () => EditorView.findFromDOM(screen.getByRole("textbox", { name: "View SELECT query" }))!;
+    const initial = editor().state.doc.toString();
+    const sql = "SELECT id, 'draft-only' AS note FROM public.orders";
+    act(() => {
+      editor().dispatch({ changes: { from: 0, to: initial.length, insert: sql }, selection: { anchor: 12 }, userEvent: "input.type" });
+      afterInput?.(harness.store);
+    });
+    return { ...harness, ddlTarget, key, editor, initial, sql };
+  }
+
+  it("protects the first edit from preview replacement or close before React commits", () => {
+    const source = activeProfile.id;
+    const { store, editor, sql } = openViewDraft((workbench) => {
+      window.dispatchEvent(new Event("nodalstudio:database-close-tab"));
+      workbench.getState().openObjectTab(source, { kind: "view", schema: "public", name: "next" });
+    });
+    const [first, second] = store.getState().stacksBySource[source].tabs;
+    expect(first).toMatchObject({ dirty: true, preview: false });
+    expect(second.preview).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Keep Open" }));
+    act(() => { store.getState().activateTab(source, first.id); });
+    expect(editor().state.doc.toString()).toBe(sql);
+  });
+
+  it("invalidates a save or discard confirmation if the reviewed draft has changed", () => {
+    const write = vi.spyOn(getPlatform(), "executeViewDdl");
+    const { editor, sql, store } = openViewDraft();
+    const view = editor();
+    const append = () => act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: " " } }));
+    fireEvent.click(screen.getByRole("button", { name: "Save View" }));
+    expect(screen.getByRole("region", { name: "Update View" })).toBeVisible();
+    append();
+    expect(screen.queryByRole("region", { name: "Update View" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    append();
+    expect(screen.queryByRole("dialog", { name: "Discard view changes?" })).toBeNull();
+    act(() => { window.dispatchEvent(new Event("nodalstudio:database-close-tab")); });
+    append();
+    fireEvent.click(screen.getByRole("button", { name: "Close Anyway" }));
+    expect(store.getState().stacksBySource[activeProfile.id].tabs).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Keep Open" }));
+    expect(editor().state.doc.toString()).toBe(sql + "   ");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("retains an in-flight save and its failure even after switching sources", async () => {
+    let rejectSave!: (reason: Error) => void;
+    vi.spyOn(getPlatform(), "executeViewDdl").mockReturnValue(new Promise((_, reject) => { rejectSave = reject; }));
+    const { store, rerenderWith, editor, sql } = openViewDraft();
+    fireEvent.click(screen.getByRole("button", { name: "Save View" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Execute" }));
+    rerenderWith({ snapshot: { ...snapshotWithView, sourceId: "another" }, ddlTarget: undefined });
+    await act(async () => { rejectSave(new Error("view save rejected")); await Promise.resolve(); });
+    rerenderWith({});
+    expect(store.getState().stacksBySource[activeProfile.id].tabs[0]).toMatchObject({ dirty: true });
+    expect(editor().state.doc.toString()).toBe(sql);
+    expect(screen.getByText("view save rejected")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save View" })).toBeEnabled();
+  });
+
+  it("uses a background save receipt only for its exact source, target and original snapshot", async () => {
+    let resolveSave!: (receipt: SchemaDdlReceipt) => void;
+    vi.spyOn(getPlatform(), "executeViewDdl").mockReturnValue(new Promise((resolve) => { resolveSave = resolve; }));
+    const { store, rerenderWith, editor, sql, initial, ddlTarget, key } = openViewDraft();
+    fireEvent.click(screen.getByRole("button", { name: "Save View" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Execute" }));
+    rerenderWith({ snapshot: { ...snapshotWithView, sourceId: "b" }, ddlTarget: { ...ddlTarget, sourceId: "b" } });
+    act(() => { store.getState().openObjectTab("b", key, { showDefinition: true }); });
+    const schema = snapshotWithView.schemas[0];
+    const after = (definition: string) => ({ ...snapshotWithView, id: "updated",
+      schemas: [{ ...schema, views: [{ ...schema.views[0], definition }] }] });
+    await act(async () => {
+      resolveSave({ kind: "refreshed", capture: { snapshot: after(sql), changeSet: null, stored: true } });
+      await Promise.resolve();
+    });
+    expect(editor().state.doc.toString()).toBe(initial);
+    rerenderWith({});
+    expect(editor().state.doc.toString()).toBe(sql);
+    expect(store.getState().stacksBySource[activeProfile.id].tabs[0]).toMatchObject({ dirty: false });
+    expect(undoDepth(editor().state)).toBe(0);
+    rerenderWith({ ddlTarget: { ...ddlTarget, host: "new.invalid" } });
+    expect(editor().state.doc.toString()).toBe(initial);
+    rerenderWith({ snapshot: after("SELECT 42 AS latest") });
+    expect(editor().state.doc.toString()).toBe("SELECT 42 AS latest");
+  });
+
+  it("preserves the edit when the save receipt belongs to a different source", async () => {
+    vi.spyOn(getPlatform(), "executeViewDdl").mockResolvedValue({
+      kind: "refreshed", capture: { snapshot: { ...snapshotWithView, sourceId: "other" }, changeSet: null, stored: true },
+    });
+    const { store, editor, sql } = openViewDraft();
+    fireEvent.click(screen.getByRole("button", { name: "Save View" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Execute" }));
+    expect(await screen.findByText(/snapshot does not match the selected source/i)).toBeVisible();
+    expect(editor().state.doc.toString()).toBe(sql);
+    expect(undoDepth(editor().state)).toBe(1);
+    expect(store.getState().stacksBySource[activeProfile.id].tabs[0]).toMatchObject({ dirty: true });
+  });
+
+  it("does not push a replacement snapshot into the user undo stack", () => {
+    const { editor, rerenderWith } = openViewDraft();
+    act(() => { undo(editor()); });
+    const schema = snapshotWithView.schemas[0];
+    const changed = { ...schema.views[0], definition: "SELECT 2 AS changed" };
+    rerenderWith({ snapshot: { ...snapshotWithView, id: "changed", schemas: [{ ...schema, views: [changed] }] } });
+    expect(editor().state.doc.toString()).toBe(changed.definition);
+    expect(undoDepth(editor().state)).toBe(0);
+    expect(redoDepth(editor().state)).toBe(0);
+  });
+
+  it("retains the view draft, SQL selection, history and dirty flag across published data, tabs and sources", async () => {
+    const platform = getPlatform();
+    const read = vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(networkPage("published"));
+    const write = vi.spyOn(platform, "executeViewDdl");
+    const { store, rerenderWith, editor, initial, sql, key, ddlTarget } = openViewDraft();
+    const dirtyTab = () => screen.getByRole("tab", { name: "recent_orders" }).parentElement;
+    expect(dirtyTab()).toHaveAttribute("data-dirty", "true");
+    expect(screen.queryByRole("button", { name: "Drop View" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(screen.getByRole("button", { name: "Drop View" })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("Security barrier"));
+    fireEvent.click(screen.getByRole("button", { name: "SQL Editor" }));
+    fireEvent.click(screen.getByRole("button", { name: "View published data" }));
+    expect(screen.getByText(/rows come from the published view/)).toBeVisible();
+    expect(await screen.findByRole("cell", { name: "published" })).toBeVisible();
+    expect(read.mock.calls[0][0].sql).toContain('"public"."recent_orders"');
+    expect(read.mock.calls[0][0].sql).not.toContain("draft-only");
+    expect(dirtyTab()).toHaveAttribute("data-dirty", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Return to draft" }));
+    act(() => { store.getState().openNewViewTab(activeProfile.id, "public"); });
+    fireEvent.click(screen.getByRole("tab", { name: "recent_orders" }));
+    rerenderWith({ snapshot: { ...snapshotWithView, sourceId: "B" }, ddlTarget: { ...ddlTarget, sourceId: "B" } });
+    act(() => { store.getState().openObjectTab("B", key, { showDefinition: true }); });
+    expect(editor().state.doc.toString()).toBe(initial);
+    rerenderWith({ historyPreview: true });
+    expect(editor().state.doc.toString()).toBe(initial);
+    rerenderWith({ connectionReadOnlyLock: true, ddlTarget: undefined });
+    expect(dirtyTab()).toHaveAttribute("data-dirty", "true");
+    rerenderWith({});
+    expect(editor().state.doc.toString()).toBe(sql);
+    expect(editor().state.selection.main.head).toBe(12);
+    expect(undoDepth(editor().state)).toBe(1);
+    act(() => { undo(editor()); });
+    expect(editor().state.doc.toString()).toBe(initial);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(screen.getByLabelText("Security barrier")).toBeChecked();
+    expect(dirtyTab()).toHaveAttribute("data-dirty", "true");
+    expect(write).not.toHaveBeenCalled();
+    expect(JSON.stringify(localStorage)).not.toContain("draft-only");
+  });
+
+  it("keeps a draft through unrelated refreshes, invalidates confirmations on changes and resets to the latest definition", () => {
+    const write = vi.spyOn(getPlatform(), "executeViewDdl");
+    const { rerenderWith, editor, ddlTarget, sql } = openViewDraft();
+    rerenderWith({ snapshot: { ...snapshotWithView, id: "unrelated" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save View" }));
+    expect(screen.getByRole("region", { name: "Update View" })).toBeVisible();
+    rerenderWith({ ddlTarget: { ...ddlTarget, host: "other.invalid" } });
+    expect(screen.queryByRole("region", { name: "Update View" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Save View" })).toBeDisabled();
+    const schema = snapshotWithView.schemas[0];
+    const changed = { ...schema.views[0], definition: "SELECT 333 AS published" };
+    rerenderWith({ snapshot: { ...snapshotWithView, id: "changed", schemas: [{ ...schema, views: [changed] }] } });
+    expect(editor().state.doc.toString()).toBe(sql);
+    expect(screen.getByRole("alert")).toHaveTextContent(/published definition changed/);
+    expect(screen.getByRole("button", { name: "Save View" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Discard view changes?" })).getByRole("button", { name: "Reset" }));
+    expect(editor().state.doc.toString()).toBe(changed.definition);
+    expect(undoDepth(editor().state)).toBe(0);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("retains a missing view draft until explicit close and clears it from reopened tabs", () => {
+    const { rerenderWith, store, sql, initial, editor } = openViewDraft();
+    const schema = snapshotWithView.schemas[0];
+    rerenderWith({ snapshot: { ...snapshotWithView, id: "deleted", schemas: [{ ...schema, views: [] }] } });
+    expect(screen.getByRole("alert")).toHaveTextContent(/missing from the current snapshot/);
+    expect(editor().state.doc.toString()).toBe(sql);
+    expect(screen.queryByRole("button", { name: "Save View" })).toBeNull();
+    act(() => { window.dispatchEvent(new Event("nodalstudio:database-close-tab")); });
+    fireEvent.click(screen.getByRole("button", { name: "Close Anyway" }));
+    rerenderWith({});
+    act(() => { store.getState().reopenLastClosedTab(activeProfile.id); });
+    expect(editor().state.doc.toString()).toBe(initial);
+    expect(undoDepth(editor().state)).toBe(0);
   });
 
   it("routes create-view and create-routine tabs to ViewDesigner and RoutineDesigner and retains dirty drafts across tab switches", () => {

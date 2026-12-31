@@ -327,6 +327,18 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 .global-search-context p { margin: 0; overflow-wrap: anywhere; color: var(--ds-secondary); font-size: var(--ds-text-caption); }
 .global-search-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .global-search-actions button { min-height: var(--ds-control-height-small); }
+.global-search-panel[data-preview] { min-width: min(360px, calc(var(--ds-viewport-width) - 96px)); }
+.global-search-panel[data-preview] .global-search-actions button { padding-inline: 6px; font-size: var(--ds-text-caption); }
+.global-search-preview {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  font-size: var(--ds-text-caption);
+}
+.global-search-preview strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.global-search-preview span { color: var(--ds-accent); }
 
 .global-search-results [role="option"] {
   display: grid;

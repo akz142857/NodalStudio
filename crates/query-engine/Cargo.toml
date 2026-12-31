@@ -17,6 +17,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 mysql-adapter = { path = "../mysql-adapter" }
 postgres-adapter = { path = "../postgres-adapter" }
 schema-model = { path = "../schema-model" }

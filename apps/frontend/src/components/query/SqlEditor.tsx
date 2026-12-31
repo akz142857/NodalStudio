@@ -36,6 +36,32 @@ interface SqlEditorProps {
   onStop: () => void;
 }
 
+// CodeMirror keeps mounted style modules on the document, even after the view is destroyed.
+const sqlEditorTheme = EditorView.theme({
+  "&": { height: "100%", fontSize: "var(--ds-text-body)", color: "var(--ds-text)", backgroundColor: "var(--ds-field)" },
+  ".cm-scroller": { overflow: "auto", fontFamily: "var(--ds-font-mono)" },
+  ".cm-content": { minHeight: "100%", padding: "12px 0", caretColor: "var(--ds-accent)" },
+  ".cm-activeLine": { backgroundColor: "transparent" },
+  "&.cm-focused .cm-activeLine:not(:has(.cm-placeholder))": { backgroundColor: "var(--ds-focus-tint)" },
+  ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px", minWidth: "30px" },
+  ".cm-line": { padding: "0 12px" },
+  ".cm-cursor": { borderLeftColor: "var(--ds-accent)" },
+  "&.cm-sql-identifier-drop-target": { boxShadow: "inset 0 0 0 1px var(--ds-accent)" },
+  ".cm-sql-identifier-drop-cursor": {
+    position: "absolute", zIndex: 3, width: "2px", background: "var(--ds-accent)",
+    borderRadius: "2px", pointerEvents: "none",
+  },
+  ".cm-sql-identifier-drop-cursor::before": {
+    content: '""', position: "absolute", top: "-2px", left: "-2px", width: "6px", height: "6px",
+    borderRadius: "50%", background: "var(--ds-accent)",
+  },
+  ".cm-placeholder": { color: "var(--ds-tertiary)" },
+  ".cm-selectionBackground, .cm-content ::selection": { backgroundColor: "var(--ds-selection) !important" },
+  ".cm-searchMatch": { backgroundColor: "var(--ds-warning-soft)" },
+  ".cm-diagnostic-error": { borderLeftColor: "var(--ds-danger)" },
+  ".cm-gutters": { backgroundColor: "var(--ds-field)", color: "var(--ds-tertiary)", borderRight: "1px solid var(--ds-separator)" },
+});
+
 const syncDraft = Annotation.define<boolean>();
 const sqlEditorKeys = [
   indentWithTab,
@@ -198,30 +224,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
             onChangeRef.current(getDocument(update.state.doc));
           }
         }),
-        EditorView.theme({
-          "&": { height: "100%", fontSize: "var(--ds-text-body)", color: "var(--ds-text)", backgroundColor: "var(--ds-field)" },
-          ".cm-scroller": { overflow: "auto", fontFamily: "var(--ds-font-mono)" },
-          ".cm-content": { minHeight: "100%", padding: "12px 0", caretColor: "var(--ds-accent)" },
-          ".cm-activeLine": { backgroundColor: "transparent" },
-          "&.cm-focused .cm-activeLine:not(:has(.cm-placeholder))": { backgroundColor: "var(--ds-focus-tint)" },
-          ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px", minWidth: "30px" },
-          ".cm-line": { padding: "0 12px" },
-          ".cm-cursor": { borderLeftColor: "var(--ds-accent)" },
-          "&.cm-sql-identifier-drop-target": { boxShadow: "inset 0 0 0 1px var(--ds-accent)" },
-          ".cm-sql-identifier-drop-cursor": {
-            position: "absolute", zIndex: 3, width: "2px", background: "var(--ds-accent)",
-            borderRadius: "2px", pointerEvents: "none",
-          },
-          ".cm-sql-identifier-drop-cursor::before": {
-            content: '""', position: "absolute", top: "-2px", left: "-2px", width: "6px", height: "6px",
-            borderRadius: "50%", background: "var(--ds-accent)",
-          },
-          ".cm-placeholder": { color: "var(--ds-tertiary)" },
-          ".cm-selectionBackground, .cm-content ::selection": { backgroundColor: "var(--ds-selection) !important" },
-          ".cm-searchMatch": { backgroundColor: "var(--ds-warning-soft)" },
-          ".cm-diagnostic-error": { borderLeftColor: "var(--ds-danger)" },
-          ".cm-gutters": { backgroundColor: "var(--ds-field)", color: "var(--ds-tertiary)", borderRight: "1px solid var(--ds-separator)" },
-        }),
+        sqlEditorTheme,
       ],
     });
     const view = new EditorView({ state, parent: hostRef.current });

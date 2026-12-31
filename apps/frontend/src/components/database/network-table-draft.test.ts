@@ -19,6 +19,7 @@ import {
   networkRowDraftId,
   networkValuesEqual,
   queryCellToNetworkValue,
+  reviewRowKey,
   type NetworkRowDraft,
 } from "./network-table-draft";
 
@@ -399,4 +400,16 @@ describe("buildNetworkTableChanges", () => {
     }
     expect(() => buildNetworkTableChanges(drafts, columns)).toThrow(/100/);
   });
+});
+
+it("only builds complete readback keys and uses the intended value for a changed key", () => {
+  const id = { column: "id", databaseType: "int8", value: { kind: "number", value: "5" } } as const;
+  const code = { column: "code", databaseType: "text", value: { kind: "text", value: "A" } } as const;
+  const nextId = { ...id, value: { kind: "number", value: "7" } } as const;
+  const columns = ["id", "code"];
+  expect(reviewRowKey({ kind: "insert", fields: [code] }, columns)).toBeUndefined();
+  expect(reviewRowKey({ kind: "insert", fields: [{ ...id, value: { kind: "default" } }, code] }, columns)).toBeUndefined();
+  expect(reviewRowKey({ kind: "insert", fields: [code, id] }, columns)).toEqual([id, code]);
+  expect(reviewRowKey({ kind: "update", key: [id, code], fields: [{ ...nextId, originalValue: id.value }] }, columns)).toEqual([nextId, code]);
+  expect(reviewRowKey({ kind: "delete", key: [id, code] }, columns)).toEqual([id, code]);
 });

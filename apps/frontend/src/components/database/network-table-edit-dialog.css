@@ -260,3 +260,42 @@
   gap: var(--ds-space-2);
   margin-top: var(--ds-space-1);
 }
+
+.network-table-review {
+  display: grid;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-bottom: 1px solid var(--ds-separator);
+  max-height: 45%;
+  overflow: auto;
+  font-size: var(--ds-text-caption);
+}
+
+.network-table-review-actions,
+.network-table-review .network-table-edit-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.network-table-review summary { cursor: pointer; }
+.network-table-review pre {
+  margin: var(--ds-space-2) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ds-font-mono);
+}
+
+.network-table-review ol { padding-inline-start: var(--ds-space-5); }
+.network-table-review li + li { margin-top: var(--ds-space-3); }
+.network-table-review li pre { margin-bottom: var(--ds-space-1); }
+.network-table-review dl > div {
+  display: grid;
+  grid-template-columns: minmax(80px, 25%) minmax(0, 1fr);
+  padding: var(--ds-space-1);
+  border-bottom: 1px solid var(--ds-separator);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.network-table-review dd { margin: 0; }

@@ -4,6 +4,7 @@ import { completionStatus, currentCompletions, startCompletion } from "@codemirr
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ObjectSqlEditor } from "../database/ObjectSqlEditor";
 import { SqlEditor } from "./SqlEditor";
 import type { DatabaseSnapshot } from "../../platform";
 import { reportSnapshot } from "../../test/schema-report-fixture";
@@ -41,6 +42,23 @@ beforeEach(() => {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText, readText } });
 });
 afterEach(() => { if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard); else Reflect.deleteProperty(navigator, "clipboard"); vi.restoreAllMocks(); });
+
+it("reuses document styles across SQL tabs and object editor remounts", () => {
+  function openAndClose() {
+    setup().unmount();
+    const props = { dialect: "postgreSql", value: "SELECT 1", label: "Definition",
+      placeholderText: "", wrap: true, readOnly: false, onChange: vi.fn() } as const;
+    const object = render(<ObjectSqlEditor {...props} />);
+    object.rerender(<ObjectSqlEditor {...props} readOnly wrap={false} />);
+    object.unmount();
+  }
+  const mountedCss = () => Array.from(document.head.querySelectorAll("style"), (style) => style.textContent).join("");
+  openAndClose();
+  const initial = mountedCss();
+  expect(initial).toContain(".cm-sql-identifier-drop-cursor");
+  for (let round = 0; round < 5; round++) openAndClose();
+  expect(mountedCss().length).toBe(initial.length);
+});
 
 describe("SQL editor editing menu", () => {
   it("copies the exact selection without changing SQL or executing it", async () => {

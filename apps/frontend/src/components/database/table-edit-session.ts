@@ -1,4 +1,5 @@
 import { createStore, useStore, type StoreApi } from "zustand";
+import type { NetworkKeyPredicate, NetworkTableSaveError } from "../../platform/types";
 import type { SqliteTableColumn, SqliteTableData, SqliteRowIdentity, SqliteValue } from "../../platform/sqlite-table";
 import type { NetworkRowDraft } from "./network-table-draft";
 
@@ -22,6 +23,12 @@ export interface TableEditScope {
   layout?: string;
 }
 
+export interface NetworkSaveReview extends Pick<NetworkTableSaveError, "operationId"> {
+  kind: Extract<NetworkTableSaveError["kind"], "outcomeUnknown" | "partialWritePossible">;
+  statements: string[];
+  keys: (NetworkKeyPredicate[] | undefined)[];
+}
+
 interface TableEdits {
   owner?: TableEditScope;
   drafts: Map<string, NetworkRowDraft>;
@@ -30,6 +37,8 @@ interface TableEdits {
   discardedBatch?: SqliteBatch;
   saving: boolean;
   saveError?: string;
+  // Retain the attempted SQL for local comparison only. Never serialize it or reuse it for a save.
+  saveReview?: NetworkSaveReview;
 }
 
 // Open tabs own these stores. Row values must never enter serialized tab metadata.
@@ -67,6 +76,7 @@ export function useTableEdits(store: TableEditSession, scope: TableEditScope) {
 
   return {
     edits: blocked || waiting ? store.getInitialState() : current,
+    saveReview: blocked ? undefined : current.saveReview,
     retained: Boolean(current.owner),
     blocked,
     saving: current.saving,

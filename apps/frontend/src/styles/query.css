@@ -21,7 +21,7 @@
 }
 
 .query-toolbar > div:first-child { display: grid; margin-right: auto; }
-.query-toolbar > div:first-child span, .query-toolbar label, .query-elapsed { color: var(--ds-tertiary); font-size: var(--ds-text-caption); }
+.query-toolbar label, .query-elapsed { color: var(--ds-tertiary); font-size: var(--ds-text-caption); }
 .query-toolbar label { display: flex; align-items: center; gap: 6px; }
 .query-toolbar select { padding: 5px 7px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-control); color: var(--ds-text); background: var(--ds-field); }
 .query-custom-limit input { width: 68px; padding: 5px 6px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-control); color: var(--ds-text); background: var(--ds-field); }

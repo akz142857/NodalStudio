@@ -19,10 +19,11 @@ import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { sanitizeLogicalDatabaseName } from "../agents/agent-db-context";
 import "./query-workspace.css";
 import { QueryHistory } from "./QueryHistory";
+import { EmptyState } from "../../design-system/EmptyState";
 import { QueryResultGrid } from "./QueryResultGrid";
 import { ExplainPlanView } from "./ExplainPlanView";
 import { buildExplainStatement, parseExplainResult } from "./explain-plan";
-import { flushQueryDraft, legacyQueryWorkspaceKey, loadQuerySession, queryWorkspaceKey, recoverQueryDraft, resizedQueryResultHeight, stageQuerySession, unboundQueryWorkspaceKey, type DraftOrigin, type QuerySession, type QueryTab } from "./query-state";
+import { cachedQueryOutput, flushQueryDraft, legacyQueryWorkspaceKey, loadQuerySession, openQuerySession, queryOutputIds, queryWorkspaceKey, recoverQueryDraft, resizedQueryResultHeight, stageQuerySession, unboundQueryWorkspaceKey, type DraftOrigin, type QuerySession, type QueryTab } from "./query-state";
 import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
 import { planSqlExecution } from "./sql-validation";
 import { resolveCapability } from "../../platform/capabilities";
@@ -52,7 +53,12 @@ export interface OpenQueryRequest {
 }
 
 function resetQueryOutput(session: QuerySession, sourceId: string, message: string): QuerySession {
-  return { ...session, outputSourceId: sourceId, output: undefined, writeExecution: undefined, outcome: undefined, message, activeTab: "message" };
+  return {
+    ...session, outputSourceId: sourceId, outputConnectionRevision: undefined, outputSnapshotId: undefined,
+    output: undefined, writeExecution: undefined, executedAt: undefined, outcome: undefined, message, activeTab: "message",
+    // A local receipt remains useful after editing a connection, but belongs only to its source.
+    writeOperationId: session.outputSourceId === sourceId ? session.writeOperationId : undefined,
+  };
 }
 
 function formatWriteSqlError(bt: Translate, error: unknown): string {
@@ -92,6 +98,7 @@ interface PendingWriteConfirmation {
 }
 
 interface ActiveQueryRun {
+  connectionRevision?: string;
   queryId?: string;
   stopped: boolean;
   write?: boolean;
@@ -99,6 +106,8 @@ interface ActiveQueryRun {
 }
 
 interface QueryPageProps {
+  executionPaused?: boolean;
+  onOpenWriteAudit?: (operationId?: string) => void;
   platform: NodalStudioPlatform;
   snapshot?: DatabaseSnapshot;
   runtimeKind?: "desktop" | "web";
@@ -137,10 +146,10 @@ interface QueryPageProps {
   onOpenSqlFromCanvas?: (sql: string, options?: { title?: string; origin?: DraftOrigin; turnId?: string }) => void;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, connectionReadOnlyLock = false, globalReadOnlyStatus, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, active = true, onActivityChange, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, executionPaused = false, onOpenWriteAudit, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, connectionReadOnlyLock = false, globalReadOnlyStatus, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, active = true, onActivityChange, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
   const workspaceVisible = useContext(WorkspaceVisibleContext);
   const interactive = active && workspaceVisible;
-  const { t: bt } = useI18n();
+  const { t: bt, formatDate } = useI18n();
   const globalReadOnlyLocked = Boolean(globalReadOnlyStatus?.enabled);
   const readOnlyLock = connectionReadOnlyLock || globalReadOnlyLocked;
   const writeBlockReason = globalReadOnlyLocked && globalReadOnlyStatus?.enforcedByPolicy
@@ -197,10 +206,10 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const sourceId = snapshot?.sourceId ?? "no-source";
   const capability = resolveCapability("read-only-query", runtimeKind, snapshot?.database.databaseType);
   const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
-  const desktopReady = Boolean(snapshot) && capability.status === "supported";
+  const desktopReady = !executionPaused && Boolean(snapshot) && capability.status === "supported";
   const canExploreLocally = Boolean(snapshot && runtimeKind === "desktop" && settings && semantics);
   const canDraftSql = snapshot?.database.databaseType !== "sqlite" && desktopReady && Boolean(settings && semantics);
-  const canOpenCanvas = canExploreLocally;
+  const canOpenCanvas = canExploreLocally && !executionPaused;
   const showingOntology = workbenchTabMode ? false : Boolean(ontologyPanel && ontologyActive);
   const drafting = workbenchTabMode === "ai-canvas"
     ? canOpenCanvas
@@ -211,7 +220,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const sessionKey = sessionKeyOverride ?? queryWorkspaceKey(sourceId);
   const sourceChangedMessage = bt("savedQueries.databaseChanged");
   const [session, setSession] = useState<QuerySession>(() => {
-    const saved = loadQuerySession(sessionKey);
+    const saved = openQuerySession(sessionKey, sourceId);
     if (saved.outputSourceId === sourceId) return saved;
     return saved.outputSourceId || saved.output || saved.outcome
       ? resetQueryOutput(saved, sourceId, sourceChangedMessage)
@@ -294,6 +303,37 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }, [targetKey, snapshot?.id, session.draft, active]);
   if (ddlPreview && !activeDdlPreview) setDdlPreview(undefined);
   if (pendingWriteConfirm && !activeWriteConfirm) setPendingWriteConfirm(undefined);
+  // Entering a snapshot-only context must not publish a late live result. A
+  // write already dispatched still owns its receipt, even while reads pause.
+  // A profile can be repointed without changing its source ID or snapshot.
+  // Keep the draft but never bind rows or pending reads to the replacement.
+  const replaced = session.outputConnectionRevision !== undefined && session.outputConnectionRevision !== connectionRevision;
+  const olderSnapshot = Boolean(session.outputSnapshotId && session.outputSnapshotId !== snapshot?.id);
+  if (replaced && runType !== "writing" && session.outputSourceId === sourceId) {
+    setSession(resetQueryOutput(session, sourceId, session.writeOperationId ? bt("dbContext.changedWrite") : sourceChangedMessage));
+    setDraftExecution(undefined);
+    setLastExecutionRefs(undefined);
+  }
+  const [readContext, setReadContext] = useState({ executionPaused, connectionRevision });
+  if (executionPaused !== readContext.executionPaused || connectionRevision !== readContext.connectionRevision) {
+    setReadContext({ executionPaused, connectionRevision });
+    if (runType === "reading") {
+      setRunType(undefined);
+      setRunningCanvasTurnId(undefined);
+      setCancelling(false);
+      if (!replaced) {
+        setSession((current) => ({ ...current, outcome: "cancelled", message: bt("dbContext.readStopped"), activeTab: "message" }));
+      }
+    }
+  }
+  useLayoutEffect(() => {
+    const read = activeQuery.current;
+    if (!read || read.write || (!executionPaused && read.connectionRevision === connectionRevision)) return;
+    sourceRevision.current += 1;
+    activeQuery.current = undefined;
+    read.stopped = true;
+    if (read.queryId) void platform.cancelQuery(read.queryId).catch(() => {});
+  }, [executionPaused, connectionRevision, platform]);
   const [previousActive, setPreviousActive] = useState(active);
   if (previousActive !== active) {
     setPreviousActive(active);
@@ -324,7 +364,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     setLastExecutionRefs(undefined);
     setGeneratedRequest(undefined);
     setOntologyChoice(undefined);
-    const loaded = loadQuerySession(sessionKey);
+    const loaded = openQuerySession(sessionKey, sourceId);
     setSession(
       sourceChanged || loaded.outputSourceId !== sourceId
         ? resetQueryOutput(loaded, sourceId, sourceChangedMessage)
@@ -376,10 +416,10 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }, [savedQueryId, savedQueryName, sessionKey, workbenchTabMode]);
   const resultPinOwner = `sql-editor-output:${sessionKey}`;
   useEffect(() => {
-    const ids = lastExecutionRefs?.sourceId === sourceId ? lastExecutionRefs.refs.map((r) => r.resultId) : [];
-    queryResultStore.pinResults(resultPinOwner, ids);
+    const ids = session.outputSourceId === sourceId ? queryOutputIds(session.output) : [];
+    queryResultStore.pinResults(resultPinOwner, ids, sourceId);
     return () => { queryResultStore.unpinOwner(resultPinOwner); };
-  }, [lastExecutionRefs, resultPinOwner, sourceId]);
+  }, [session.output, session.outputSourceId, resultPinOwner, sourceId]);
   const historySnapshotId = snapshot?.id;
   useEffect(() => {
     if (!active || !historySnapshotId || !desktopReady) return;
@@ -441,6 +481,10 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       output: undefined,
       writeExecution: undefined,
       outcome: undefined,
+      writeOperationId: queryId,
+      outputConnectionRevision: connectionRevision,
+      outputSnapshotId: snapshot.id,
+      executedAt: new Date().toISOString(),
       message: bt("writeSql.executing"),
       activeTab: "message",
       outputCollapsed: false,
@@ -482,6 +526,15 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
           truncated: stmt.truncated,
           notices: stmt.notices,
         }));
+      // RETURNING grids share the bounded row cache. Do not create an agent
+      // handoff or duplicate the SQL in result metadata.
+      rowResults.forEach((result, index) => {
+        queryResultStore.store({
+          resultId: `${result.queryId}:${index}`, queryId: result.queryId, statementIndex: index,
+          sourceId, snapshotId: snapshot.id, connectionRevision, origin: "manual",
+          executedSql: "", executedAt: new Date().toISOString(),
+        }, result);
+      });
       const messages: string[] = [];
       for (const [idx, stmt] of writeResult.statements.entries()) {
         const stmtDetail = stmt.columns.length > 0
@@ -646,7 +699,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     if (!isUneditedDraft) setAppliedDraft(undefined);
     setDraftExecution(undefined);
     setLastExecutionRefs(undefined);
-    const execution: ActiveQueryRun = { stopped: false };
+    const execution: ActiveQueryRun = { stopped: false, connectionRevision };
     const revision = sourceRevision.current;
     activeQuery.current = execution;
     const rowLimit = session.rowLimit;
@@ -658,11 +711,14 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       output: undefined,
       writeExecution: undefined,
       outcome: undefined,
+      writeOperationId: undefined,
+      outputConnectionRevision: connectionRevision,
+      outputSnapshotId: snapshot.id,
+      executedAt: new Date().toISOString(),
       message: numbered ? bt("queryExecution.runningBatch", { count: statements.length }) : bt("business.executingReadOnlyQuery"),
       activeTab: "message",
       outputCollapsed: false,
     }));
-    const results: QueryExecutionResult[] = [];
     const storedRefs: ExecutionResultRef[] = [];
     const messages: string[] = [];
     let outcome: QuerySession["outcome"] = "succeeded";
@@ -684,7 +740,6 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         });
         execution.queryId = undefined;
         if (sourceRevision.current !== revision) return;
-        results.push(result);
         const ref: ExecutionResultRef = {
           resultId: `${result.queryId}:${statementNumber - 1}`,
           queryId: result.queryId,
@@ -718,12 +773,15 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
             queryAgentStore.attachResultsToTurn(sourceId, currentApplied.turnId, storedRefs);
           }
         }
+        const output = storedRefs.length
+          ? cachedQueryOutput(sourceId, storedRefs.map((ref) => ref.resultId), numbered) : undefined;
+        const firstAvailable = output?.results.findIndex((result) => result !== undefined) ?? -1;
         setSession((current) => ({
           ...current,
-          output: results.length ? { results, numbered } : undefined,
+          output,
           outcome,
           message: messages.join("\n"),
-          activeTab: outcome !== "succeeded" ? "message" : numbered ? 0 : "results",
+          activeTab: outcome !== "succeeded" ? "message" : numbered ? Math.max(0, firstAvailable) : "results",
           outputCollapsed: false,
         }));
         activeQuery.current = undefined;
@@ -747,7 +805,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       return;
     }
     queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, runError: undefined }));
-    const execution: ActiveQueryRun = { stopped: false };
+    const execution: ActiveQueryRun = { stopped: false, connectionRevision };
     const revision = sourceRevision.current;
     activeQuery.current = execution;
     const rowLimit = session.rowLimit;
@@ -977,7 +1035,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     window.addEventListener("mousemove", move, { passive: false });
     window.addEventListener("mouseup", finish, { once: true });
   }
-  const outputHeight = session.outputCollapsed ? "46px" : session.outputResized ? `${session.resultHeight}px` : "45%";
+  const outputHeight = session.outputCollapsed ? "46px" : session.outputResized ? `${session.resultHeight}px`
+    : workbenchTabMode === "sql" && session.output?.results.length ? "55%" : "45%";
   const { output, activeTab, writeExecution } = session;
   const activeResult = output?.results[typeof activeTab === "number" ? activeTab : 0];
   const showingResult = activeTab === "results" || typeof activeTab === "number";
@@ -1100,6 +1159,11 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     <span>{savedQuery.name}</span><ActionIcon name="edit" />
   </button> : null;
 
+  const schemaCount = snapshot?.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot?.schemas.length ?? 0 });
+  const targetLabel = snapshot ? [connectionName, snapshot.database.name, dialectLabel, schemaCount].filter(Boolean).join(" · ") : undefined;
+  const lockLabel = connectionReadOnlyLock ? bt("connectionSafety.badge.connectionReadOnly")
+    : globalReadOnlyStatus?.enforcedByPolicy ? bt("globalReadOnly.topbarPolicyLocked") : bt("globalReadOnly.topbarReadOnly");
+
   return <section ref={pageRef} className="query-page" aria-label={bt("business.queryWorkspace")} data-focus-output={focusOutput || undefined} style={{ "--query-output-height": outputHeight } as CSSProperties}
     onFocusCapture={(event) => { restoreEditorFocus.current = event.target instanceof Element && Boolean(event.target.closest(".cm-editor")); }}
     onKeyDownCapture={(event) => {
@@ -1123,10 +1187,30 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }}>
     {activity === "writing" && readOnlyLock && <div className="table-data-readonly-lock-note" role="alert">{bt("connectionSafety.relocked")}</div>}
     <header className="query-toolbar">
-      <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={connectionReadOnlyLock} readOnlyLabel={bt("connectionSafety.badge.connectionReadOnly")} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
+      <div className="query-source" title={targetLabel}>
+        <ActionIcon name="database" />
+        <div>
+          <div className="query-source-title-row">
+            <strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong>
+            <ConnectionEnvironmentBadge environment={connectionEnvironment} compact />
+          </div>
+          <div className="query-source-details">
+            <ConnectionEnvironmentBadge readOnlyLock={readOnlyLock} readOnlyLabel={lockLabel} compact />
+            <span className="query-source-description">
+              {snapshot ? <>
+                <span className={connectionName ? "query-source-engine" : undefined}>{dialectLabel} · </span>
+                {connectionName || schemaCount}
+              </> : bt("business.selectDatabase")}
+            </span>
+          </div>
+        </div>
+      </div>
       <div className="query-toolbar-actions">
         {!applyingDdl && !nonSqlTab && action === "query" && <>
-            <label className="query-limit">{bt("business.rowLimit")}<select title={bt("queryExecution.rowLimitHint")} value={[100, 500, 1000].includes(session.rowLimit) ? session.rowLimit : "custom"} onChange={(event) => setSession((current) => ({ ...current, rowLimit: event.target.value === "custom" ? 5000 : Number(event.target.value) }))}><option value={100}>100</option><option value={500}>500</option><option value={1000}>1,000</option><option value="custom">{bt("business.custom")}</option></select></label>
+            <label className="query-limit">
+              <span>{bt("business.rowLimit")}</span>
+              <span className="query-limit-short">{bt("queryExecution.compactLimit")}</span>
+              <select aria-label={bt("business.rowLimit")} title={bt("queryExecution.rowLimitHint")} value={[100, 500, 1000].includes(session.rowLimit) ? session.rowLimit : "custom"} onChange={(event) => setSession((current) => ({ ...current, rowLimit: event.target.value === "custom" ? 5000 : Number(event.target.value) }))}><option value={100}>100</option><option value={500}>500</option><option value={1000}>1,000</option><option value="custom">{bt("business.custom")}</option></select></label>
             {![100, 500, 1000].includes(session.rowLimit) ? <label className="query-custom-limit"><input aria-label={bt("business.customRowLimit")} type="number" min={1} max={5000} value={session.rowLimit} onChange={(event) => setSession((current) => ({ ...current, rowLimit: Math.min(5000, Math.max(1, Number(event.target.value) || 1)) }))} /></label> : null}
           </>}
         <QueryRunControls action={action} runLabel={runLabel} executing={executing} cancelling={cancelling} disabled={!desktopReady || nonSqlTab || editorBlocked}
@@ -1140,7 +1224,10 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         {workbenchTabMode === "sql" && <>{documentName}{editorActions}</>}
       </div>
     </header>
-    {!desktopReady && (snapshot || runtimeKind !== "desktop") ? <div className="query-runtime-notice">{runtimeKind === "web" ? bt("business.queryIsAvailableOnlyInTheDesktopAppThe") : capability.scope}</div> : null}
+    {(executionPaused || olderSnapshot) && session.output && session.executedAt && <div className="query-runtime-notice" role="status">
+      {bt("dbContext.previousResult", { time: formatDate(session.executedAt) })}
+    </div>}
+    {!executionPaused && !desktopReady && (snapshot || runtimeKind !== "desktop") ? <div className="query-runtime-notice">{runtimeKind === "web" ? bt("business.queryIsAvailableOnlyInTheDesktopAppThe") : capability.scope}</div> : null}
     {!nonSqlTab && session.previousDraft ? <div className="query-draft-notice">
       <button type="button" disabled={executing} onClick={restorePreviousDraft}>{bt("databaseExport.restorePreviousDraft")}</button>
     </div> : null}
@@ -1191,7 +1278,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         <SqlEditor key={sessionKey} ref={editorRef} value={session.draft} snapshot={snapshot}
           onChange={(draft) => { setSaveFeedback(undefined); setSession((current) => ({ ...current, draft })); }}
           onSelectionChange={(selection) => setExecutionSelection(selection ? { ...selection, sessionKey } : undefined)}
-          onRun={(sqlText) => void run(sqlText)} executing={executing} disabled={!active || !desktopReady || editorBlocked} placeholderText={editorPlaceholder} onStop={stopQuery} />
+          onRun={(sqlText) => void run(sqlText)} executing={executing} disabled={!active || (!desktopReady && !executionPaused) || editorBlocked} placeholderText={editorPlaceholder} onStop={stopQuery} />
       </div> : null}
       {workbenchTabMode !== "sql" && canOpenCanvas && snapshot && settings && semantics ? <div className="query-draft-pane" role={workbenchTabMode ? undefined : "tabpanel"} id={workbenchTabMode ? undefined : `${editorId}-draft-panel`} aria-labelledby={workbenchTabMode ? undefined : `${editorId}-draft`} hidden={!drafting}><QueryDraftPanel platform={platform} snapshot={snapshot} settings={settings} semantics={semantics} seed={draftSeed} initialTable={selectedTable} canDraftSql={canDraftSql} execution={draftExecution?.sourceId === sourceId && draftExecution.snapshotId === snapshot.id ? draftExecution : undefined} onOpenSettings={() => onOpenAiSettings?.()} onLocateTable={onLocateTable} onLocateColumn={onLocateColumn} onCreateRelationship={onCreateRelationship} ontologyEntries={ontology?.entries} onOpenOntology={(id) => { if (ontologyScopeKey) setOntologyChoice({ scopeKey: ontologyScopeKey, matches: [id] }); }} onReviewOntology={(id) => ontology?.review(id)} onResolveOntology={openMatchingOntology} ontologyLoading={ontology?.loading} onUseSql={(sql, turnId) => { if (onOpenSqlFromCanvas) onOpenSqlFromCanvas(sql, { turnId }); else setGeneratedRequest({ sourceId, snapshotId: snapshot.id, sql, binding: draftBinding, turnId }); }} onRunSql={desktopReady ? (sql, turnId) => void runCanvasSql(sql, turnId) : undefined} runningTurnId={runningCanvasTurnId} onStopRun={stopQuery} /></div> : null}
       {ontologyPanel ? <div className="query-ontology-pane" role="tabpanel" id={`${editorId}-ontology-panel`} aria-labelledby={`${editorId}-ontology`} hidden={!showingOntology}>{ontologyPanel}</div> : null}
@@ -1201,24 +1288,29 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       event.preventDefault();
       setSession((current) => ({ ...current, outputCollapsed: false, outputResized: true, resultHeight: resizedQueryResultHeight(outputRef.current?.getBoundingClientRect().height || current.resultHeight, 0, event.key === "ArrowUp" ? -20 : 20) }));
     }}><span /></div>
-    <section ref={outputRef} hidden={nonSqlTab} className="query-output" aria-label={bt("business.queryOutputPane")} data-collapsed={session.outputCollapsed || undefined}>
+    <section ref={outputRef} hidden={nonSqlTab} className="query-output" data-result-summary={Boolean(summaryResult && !writeExecution) || undefined} aria-label={bt("business.queryOutputPane")} data-collapsed={session.outputCollapsed || undefined}>
       <header className="query-output-toolbar">
         <div className="query-output-tabs" role="tablist" aria-label={bt("business.queryOutput")}>{tabs.map((tab, index) => <button key={tab.id} type="button" role="tab" aria-label={`${tab.label}${tab.count !== undefined ? ` ${tab.count}` : ""}`} id={`${outputId}-${tab.id}`} aria-controls={`${outputId}-panel`} aria-selected={session.activeTab === tab.id} tabIndex={session.activeTab === tab.id ? 0 : -1} onClick={() => selectTab(tab.id)} onKeyDown={(event) => {
           const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : undefined;
           if (next === undefined) return;
           event.preventDefault(); selectTab(tabs[next].id);
           document.getElementById(`${outputId}-${tabs[next].id}`)?.focus();
-        }}>{tab.label}{tab.count !== undefined ? <span className="query-tab-count">{tab.count}</span> : null}</button>)}</div>
-        <span className="query-result-summary" role="status">{outputSummary}</span>
+        }}>{tab.label}{tab.count !== undefined && tab.id !== "results" ? <span className="query-tab-count">{tab.count}</span> : null}</button>)}</div>
+        <span className="query-result-summary" title={outputSummary} role="status">{outputSummary}</span>
         <div className="query-pane-actions">
           {onSendToAgent && session.outcome === "failed" && !showingResult ? (
-            <button type="button" className="query-add-to-canvas" onClick={() => sendSqlToAgent("debug")}>
+            <button type="button" className="query-add-to-canvas" aria-label={bt("queryExecution.debugWithAgent")} title={bt("queryExecution.debugWithAgent")} onClick={() => sendSqlToAgent("debug")}>
               <ActionIcon name="ai" />
               <span>{bt("queryExecution.debugWithAgent")}</span>
             </button>
           ) : null}
-          {canOpenCanvas && snapshot && lastExecutionRefs?.sourceId === sourceId && lastExecutionRefs.refs.length > 0 && !lastExecutionRefs.refs[0]?.turnId && showingResult ? (
-            <button type="button" className="query-add-to-canvas" onClick={() => {
+          {onOpenWriteAudit && session.writeOperationId && !executing && (
+            <button type="button" className="query-add-to-canvas" onClick={() => onOpenWriteAudit(session.writeOperationId)}>
+              {bt("databaseAudit.title")}
+            </button>
+          )}
+          {canOpenCanvas && snapshot && !olderSnapshot && lastExecutionRefs?.sourceId === sourceId && lastExecutionRefs.refs.length > 0 && !lastExecutionRefs.refs[0]?.turnId && showingResult ? (
+            <button type="button" className="query-add-to-canvas" aria-label={bt("agent.addResultToCanvas")} title={bt("agent.addResultToCanvas")} onClick={() => {
               const refs = lastExecutionRefs.refs;
               const created = queryAgentStore.appendTurn(sourceId, {
                 sourceId,
@@ -1277,7 +1369,13 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
           </div>
         ) : null}
         <div className="query-output-content">
-          {showingResult ? (
+          {showingResult && executionPaused && !activeResult && !output ? (
+            <EmptyState className="query-empty-state" icon={<ActionIcon name="grid" />} title={bt("dbContext.pausedSql")} />
+          ) : showingResult && output && !activeResult ? (
+            <p className="query-message" role="status">
+              {bt(writeExecution ? "queryExecution.releasedWrite" : "queryExecution.releasedRead")}
+            </p>
+          ) : showingResult ? (
             active ? (
               showingExplainPlan && activeExplainPlan ? (
                 <ExplainPlanView

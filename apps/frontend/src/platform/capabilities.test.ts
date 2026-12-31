@@ -5,7 +5,7 @@ import type { DatabaseInfo, RuntimeInfo } from "./types";
 describe("declared capability matrix", () => {
   it("defines every feature once, with all six combinations and an explicit scope", () => {
     expect(new Set(capabilityDefinitions.map((definition) => definition.id)).size).toBe(capabilityDefinitions.length);
-    expect(capabilityDefinitions).toHaveLength(26);
+    expect(capabilityDefinitions).toHaveLength(27);
     for (const definition of capabilityDefinitions) {
       expect(Object.keys(definition.targets).sort()).toEqual(capabilityTargets.map((target) => target.id).sort());
       for (const target of capabilityTargets) {
@@ -20,7 +20,10 @@ describe("declared capability matrix", () => {
     expect(resolveCapability("database-connection", target.runtime, target.database).status).toBe(target.runtime === "desktop" ? "supported" : "unavailable");
     expect(resolveCapability("read-only-query", target.runtime, target.database).status).toBe(target.runtime === "desktop" ? "supported" : "unavailable");
     expect(resolveCapability("controlled-write-sql", target.runtime, target.database).status).toBe(
-      target.runtime === "desktop" && target.database !== "sqlite" ? "supported" : "unavailable",
+      target.runtime === "web" ? "unavailable" : target.database === "sqlite" ? "partial" : "supported",
+    );
+    expect(resolveCapability("data-export", target.runtime, target.database).status).toBe(
+      target.runtime === "web" ? "unavailable" : target.database === "postgreSql" ? "supported" : "partial",
     );
     expect(resolveCapability("table-data-edit", target.runtime, target.database).status).toBe(
       target.runtime === "desktop" ? "supported" : "unavailable",
@@ -45,10 +48,10 @@ describe("declared capability matrix", () => {
     expect(currentCapabilityTarget(runtime as RuntimeInfo["kind"], database as DatabaseInfo["databaseType"])).toBeUndefined();
     expect(resolveCapability("read-only-query", runtime as RuntimeInfo["kind"], database as DatabaseInfo["databaseType"]).status).toBe("unknown");
   });
-  it("bounds DDL import to temporary previews while keeping physical editing and execution unavailable", () => {
+  it("separates temporary DDL import from reviewed desktop schema changes", () => {
     for (const target of capabilityTargets) {
       expect(resolveCapability("ddl-import", target.runtime, target.database).status).toBe(target.database === "sqlite" ? "unavailable" : "partial");
-      expect(resolveCapability("physical-edit", target.runtime, target.database).status).toBe("unavailable");
+      expect(resolveCapability("physical-edit", target.runtime, target.database).status).toBe(target.runtime === "desktop" ? "partial" : "unavailable");
     }
   });
   it("declares portable read-only Viewer scope for all six targets without implying shared history or revocation", () => {

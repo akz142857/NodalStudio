@@ -150,8 +150,11 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(screen.getByTestId("database-initializing")).toHaveTextContent("false");
   });
 
-  it("keeps Database active while the global search is open and locates the keyboard selection", async () => {
-    await mount();
+  it("previews the selected schema in Database and offers a separate Model action", async () => {
+    const platform = await mount();
+    const run = vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue({
+      queryId: "search-read", columns: [], rows: [], rowCount: 0, durationMs: 1, truncated: false, notices: [],
+    });
     fireEvent.click(screen.getByRole("button", { name: "Load navigation fixture" }));
     const database = screen.getByRole("button", { name: "Database" });
     fireEvent.click(database);
@@ -165,9 +168,15 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(selected).toHaveAttribute("aria-selected", "false");
     selected = screen.getByRole("option", { selected: true });
     expect(input).toHaveAttribute("aria-activedescendant", selected.id);
+    const schema = selected.textContent?.includes("archive") ? "archive" : "public";
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
+    expect(database).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(run).toHaveBeenCalledOnce());
+    expect(run.mock.calls[0][0].sql).toContain(schema);
     expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "orders" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Locate in Model" })[0]);
+    expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByRole("listbox", { name: "Schema search results" })).not.toBeInTheDocument();
   });
 
@@ -286,6 +295,25 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     fireEvent.contextMenu(view);
     expect(screen.getByRole("menuitem", { name: "Drop View" })).toBeVisible();
     expect(executeViewDdl).not.toHaveBeenCalled();
+  });
+
+  it("protects an unsaved view definition from the tree drop action", async () => {
+    const platform = await mount({ globalReadOnly: false });
+    const execute = vi.spyOn(platform, "executeViewDdl");
+    fireEvent.click(screen.getByRole("button", { name: "Load MySQL object fixture" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    const tree = within(screen.getByRole("region", { name: "Database structure" }));
+    fireEvent.click(tree.getByRole("button", { name: /^Views/ }));
+    const view = tree.getByRole("button", { name: "recent_orders" });
+    fireEvent.contextMenu(view);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit View" }));
+    const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "View SELECT query" }))!;
+    act(() => editor.dispatch({ changes: { from: 0, insert: "/* draft */ " } }));
+    fireEvent.contextMenu(view);
+    const drop = screen.getByRole("menuitem", { name: /Save or discard the view draft/ });
+    fireEvent.click(drop);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it("saves named queries by data source and opens them in Database tabs without executing or losing drafts", async () => {

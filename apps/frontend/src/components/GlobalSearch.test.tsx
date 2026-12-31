@@ -35,6 +35,86 @@ afterEach(() => {
 const [customers, orders] = reportSnapshot.schemas[0].tables;
 const label = (name: string) => new RegExp(name, "i");
 
+function tableSearchProps() {
+  return {
+    store: createSchemaSearchStore(), inputRef: createRef<HTMLInputElement>(), snapshot: reportSnapshot,
+    context: { includeComments: false }, showActions: true, canOpenInQuery: true, t: createTranslator("en"),
+    onPreviewTable: vi.fn(), onLocate: vi.fn(), onOpenInQuery: vi.fn(), onShowRelated: vi.fn(),
+  } satisfies GlobalSearchProps;
+}
+
+it("previews the selected schema on Enter and the clicked row on click, independently of the other actions", () => {
+  const props = tableSearchProps();
+  render(<GlobalSearch {...props} />);
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "orders" } });
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  const archivedOrders = reportSnapshot.schemas[1].tables[0];
+  expect(screen.getByRole("option", { name: /orders archive/, selected: true })).toBeVisible();
+  expect(input).toHaveAccessibleDescription("archive.orders Press Enter to preview data");
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(props.onPreviewTable).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(props.onPreviewTable).toHaveBeenCalledWith(expect.objectContaining({ table: archivedOrders }));
+  fireEvent.click(screen.getByRole("option", { name: /orders public/ }));
+  expect(props.onPreviewTable).toHaveBeenLastCalledWith(expect.objectContaining({ table: orders }));
+  expect(props.onLocate).not.toHaveBeenCalled();
+
+  fireEvent.pointerMove(screen.getByRole("option", { name: /orders archive/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Locate in Model" }));
+  expect(props.onLocate).toHaveBeenCalledWith(expect.objectContaining({ table: archivedOrders }));
+  fireEvent.click(screen.getByRole("button", { name: "Use in Query" }));
+  expect(props.onOpenInQuery).toHaveBeenCalledWith(expect.objectContaining({ table: archivedOrders }));
+  fireEvent.click(screen.getByRole("button", { name: "View relationships" }));
+  expect(props.onShowRelated).toHaveBeenCalledWith(archivedOrders);
+  expect(props.onPreviewTable).toHaveBeenCalledTimes(2);
+});
+
+it("shows both schemas for a shared alias and keeps the alias when previewing or using it in a query", () => {
+  const props = tableSearchProps();
+  const archivedOrders = reportSnapshot.schemas[1].tables[0];
+  const records = [orders, archivedOrders].map((table): PersonalAlias => ({
+    alias: "交易", normalizedAlias: "交易", tableKey: objectId(table.key), recordKey: table.key.schema,
+    enabled: true, sourceDisplayName: reportSnapshot.database.name,
+  }));
+  render(<SearchAliasesContext.Provider value={{ sourceId: reportSnapshot.sourceId, records }}>
+    <GlobalSearch {...props} onSaveAlias={vi.fn()} t={createTranslator("zh-CN")} />
+  </SearchAliasesContext.Provider>);
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "交易" } });
+  expect(screen.getByRole("option", { name: /orders public · 别名 · 交易/ })).toBeVisible();
+  fireEvent.pointerMove(screen.getByRole("option", { name: /orders archive · 别名 · 交易/ }));
+  expect(input).toHaveAccessibleDescription("archive.orders 按 Enter 预览数据");
+  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.click(screen.getByRole("button", { name: "用于查询" }));
+  const expected = { table: archivedOrders, alias: "交易" };
+  expect(props.onPreviewTable).toHaveBeenCalledWith(expect.objectContaining(expected));
+  expect(props.onOpenInQuery).toHaveBeenCalledWith(expect.objectContaining(expected));
+  fireEvent.click(screen.getByRole("button", { name: "定位到模型" }));
+  expect(props.onLocate).toHaveBeenCalledWith(expect.objectContaining(expected));
+});
+
+it("previews frequent tables and restores model navigation when the preview handler is removed", () => {
+  const props = tableSearchProps();
+  const context = { ...props.context, workingSetScores: new Map([[objectId(customers.key), 1]]) };
+  const { rerender } = render(<GlobalSearch {...props} context={context} />);
+  const input = screen.getByRole("combobox");
+  fireEvent.focus(input);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(props.onPreviewTable).toHaveBeenCalledWith(expect.objectContaining({ table: customers }));
+  expect(screen.getByRole("button", { name: "Locate in Model" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Use in Query" })).toBeNull();
+
+  rerender(<GlobalSearch {...props} context={context} onPreviewTable={undefined} />);
+  fireEvent.change(input, { target: { value: "customer" } });
+  expect(input).not.toHaveAttribute("aria-describedby");
+  expect(screen.queryByRole("button", { name: "Locate in Model" })).toBeNull();
+  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.click(screen.getByRole("option", { name: /customers.*public/ }));
+  expect(props.onLocate).toHaveBeenCalledTimes(2);
+  expect(props.onPreviewTable).toHaveBeenCalledTimes(1);
+});
+
 it("binds and undoes the explicitly targeted row after pointer moves", async () => {
   const snapshot = {
     ...reportSnapshot, schemas: [{ ...reportSnapshot.schemas[0], tables: [customers, orders].map((table) => ({ ...table, comment: "客户明细" })) }],

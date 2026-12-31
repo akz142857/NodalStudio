@@ -9,6 +9,7 @@ import {
   type TableDefinition,
 } from "../platform";
 import type { NetworkRowData, NetworkTableChangesPreview, ViewDefinition } from "../platform/types";
+import { createTableEditSession } from "./database/table-edit-session";
 import { TableDataPreview, type NetworkTableEditTarget } from "./TableDataPreview";
 
 const ordersTable: TableDefinition = {
@@ -424,7 +425,7 @@ describe("TableDataPreview network row editing", () => {
     expect(screen.queryByRole("cell", { name: "local" })).toBeNull();
   });
 
-  it("ignores late row and preview responses even after restoring the original layout", async () => {
+  it.each(["layout", "read-only lock"])("ignores late row and preview responses after restoring the original %s", async (change) => {
     const platform = getPlatform();
     const row = deferred<NetworkRowData>();
     const preview = deferred<NetworkTableChangesPreview>();
@@ -436,21 +437,28 @@ describe("TableDataPreview network row editing", () => {
     vi.spyOn(platform, "fetchNetworkTableRow").mockReturnValue(row.promise);
     vi.spyOn(platform, "previewNetworkTableChanges").mockReturnValue(preview.promise);
     const save = vi.spyOn(platform, "saveNetworkTableChanges");
-    const { changeTable } = renderPreview();
-    const changed = { ...ordersTable, columns: ordersTable.columns.slice(0, 3) };
+    const { changeTable, changeTarget } = renderPreview();
+    function roundTrip() {
+      if (change === "layout") {
+        changeTable({ ...ordersTable, columns: ordersTable.columns.slice(0, 3) });
+        changeTable(ordersTable);
+      } else {
+        changeTarget({ ...defaultEditTarget, readOnlyLock: true, lockSource: "global" });
+        expect(screen.queryByRole("button", { name: "Preview SQL & Save" })).toBeNull();
+        changeTarget(defaultEditTarget);
+      }
+    }
     fireEvent.doubleClick(await screen.findByRole("cell", { name: /short/ }));
     fireEvent.click(screen.getByRole("button", { name: "Delete Row" }));
     fireEvent.click(screen.getByRole("button", { name: "Load full value" }));
-    changeTable(changed);
-    changeTable(ordersTable);
+    roundTrip();
     await act(async () => {
       row.resolve({ columns: [page.columns[1]], cells: [{ kind: "text", value: "stale", truncated: false }] });
       await row.promise;
     });
     expect(screen.getByRole("button", { name: "Load full value" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
-    changeTable(changed);
-    changeTable(ordersTable);
+    roundTrip();
     await act(async () => {
       preview.resolve({ statements: ["DELETE"], insertCount: 0, updateCount: 0, deleteCount: 1 });
       await preview.promise;
@@ -572,6 +580,7 @@ describe("TableDataPreview network row editing", () => {
       sourceId: "src-pg-1",
       schema: "public",
       table: "orders",
+      profileUpdatedAt: defaultEditTarget.profileUpdatedAt,
       key: [{ column: "id", databaseType: "int8", value: { kind: "number", value: "501" } }],
     });
 
@@ -615,8 +624,11 @@ describe("TableDataPreview network row editing", () => {
     noPkView.unmount();
 
     // 2. View
-    const viewRender = renderPreview({ table: ordersView });
+    const viewRender = renderPreview({ table: ordersView, onShowDefinition: vi.fn() });
     expect(await screen.findByText("View is read-only")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Definition" })).toBeVisible();
+    viewRender.changeTarget({ ...defaultEditTarget, readOnlyLock: true });
+    expect(screen.getByRole("button", { name: "Definition (read-only)" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "+ Add Row" })).toBeNull();
     viewRender.unmount();
 
@@ -677,6 +689,202 @@ describe("TableDataPreview network row editing", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     // Draft remains staged after cancelling failed save
     expect(screen.getByText("+0 / ~1 / -0")).toBeVisible();
+  });
+
+  it.each(["outcomeUnknown", "partialWritePossible"] as const)(
+    "freezes the attempted batch on %s until a successful refresh and explicit review",
+    async (kind) => {
+      const platform = getPlatform();
+      const page = (note: string) => makePageResult([[
+        { kind: "text", value: "1", truncated: false },
+        { kind: "text", value: note, truncated: false },
+        { kind: "null" }, { kind: "null" },
+      ]]);
+      const read = vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page("before"));
+      const preview = vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+        statements: ["INSERT INTO orders (note) VALUES ('draft')"], insertCount: 1, updateCount: 0, deleteCount: 0,
+      });
+      const save = vi.spyOn(platform, "saveNetworkTableChanges").mockRejectedValue({ kind, message: "driver details" });
+      const editSession = createTableEditSession();
+      const view = renderPreview({ editSession, onOpenWriteAudit: vi.fn() });
+      await screen.findByRole("cell", { name: "before" });
+      fireEvent.click(screen.getByRole("button", { name: "+ Add Row" }));
+      fireEvent.change(within(screen.getByRole("region", { name: "Row Editor" })).getByLabelText("note"), { target: { value: "draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Confirm Save" }));
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(kind === "outcomeUnknown" ? /did not confirm/ : /may have been saved/));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Preview SQL & Save" })).toBeNull();
+      expect(screen.queryByRole("cell", { name: "draft" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
+      // An older host supplied no operation ID. Never link to a guessed record.
+      expect(screen.queryByRole("button", { name: "Recent writes" })).toBeNull();
+      expect(editSession.getState().drafts.size).toBe(1);
+      fireEvent.click(screen.getByText("Review attempted SQL (1)"));
+      expect(screen.getByText(/INSERT INTO orders/)).toBeVisible();
+      expect(screen.getByText(/row key is unknown/)).toBeVisible();
+
+      // A hidden editor or history round trip must not unlock the batch.
+      view.unmount();
+      renderPreview({ editSession });
+      await screen.findByRole("cell", { name: "before" });
+      const refresh = screen.getByRole("button", { name: "Refresh to verify" });
+      const resume = screen.getByRole("button", { name: /return to draft/ });
+      const clear = screen.getByRole("button", { name: /clear draft/ });
+      expect(resume).toBeDisabled();
+      expect(clear).toBeDisabled();
+      read.mockRejectedValueOnce(new Error("Read failed"));
+      fireEvent.click(refresh);
+      await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+      expect(resume).toBeDisabled();
+      expect(clear).toBeDisabled();
+      read.mockResolvedValue(page("server value"));
+      fireEvent.click(refresh);
+      expect(await screen.findByRole("cell", { name: "server value" })).toBeVisible();
+      expect(resume).toBeEnabled();
+      expect(clear).toBeEnabled();
+
+      if (kind === "outcomeUnknown") {
+        fireEvent.click(resume);
+        expect(screen.getByRole("cell", { name: "draft" })).toBeVisible();
+        expect(screen.queryByRole("dialog")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+        expect(await screen.findByRole("button", { name: "Confirm Save" })).toBeVisible();
+        expect(preview).toHaveBeenCalledTimes(2);
+      } else {
+        fireEvent.click(clear);
+        expect(editSession.getState().drafts.size).toBe(0);
+        expect(screen.getByRole("button", { name: "Preview SQL & Save" })).toBeDisabled();
+      }
+      expect(save).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps an unknown write on its original target and lets a globally locked connection verify it read-only", async () => {
+    const platform = getPlatform();
+    const page = makePageResult([[
+      { kind: "text", value: "101", truncated: false }, { kind: "text", value: "original", truncated: false },
+      { kind: "null" }, { kind: "null" },
+    ]]);
+    const read = vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page);
+    vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE orders SET note = 'pending' WHERE id = 101"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    const readRow = vi.spyOn(platform, "fetchNetworkTableRow").mockResolvedValue({
+      columns: [{ name: "note", databaseType: "text" }], cells: [{ kind: "text", value: "confirmed", truncated: false }],
+    });
+    let reject!: (error: unknown) => void;
+    const save = vi.spyOn(platform, "saveNetworkTableChanges").mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+    const editSession = createTableEditSession();
+    const openAudit = vi.fn();
+    const { changeTarget } = renderPreview({ editSession, onOpenWriteAudit: openAudit });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "note" }), { target: { value: "pending" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Save" }));
+    changeTarget({ ...defaultEditTarget, host: "another.invalid" });
+    await act(() => { reject({ kind: "outcomeUnknown", operationId: "attempt-a", message: "unknown" }); return Promise.resolve(); });
+    expect(screen.queryByText(/Review attempted SQL/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Recent writes" })).toBeNull();
+    expect(screen.getByRole("button", { name: "+ Add Row" })).toBeDisabled();
+
+    changeTarget({ ...defaultEditTarget, readOnlyLock: true, lockSource: "global" });
+    await screen.findByRole("cell", { name: "original" });
+    expect(screen.queryByRole("button", { name: "+ Add Row" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Recent writes" }));
+    expect(openAudit).toHaveBeenCalledWith("attempt-a");
+    fireEvent.click(screen.getByText("Review attempted SQL (1)"));
+    const lookup = screen.getByRole("button", { name: "Read current row by key" });
+    expect(lookup).toBeEnabled();
+    fireEvent.click(lookup);
+    expect(await screen.findByText("confirmed")).toBeVisible();
+    expect(readRow).toHaveBeenCalledWith(expect.objectContaining({ profileUpdatedAt: defaultEditTarget.profileUpdatedAt }));
+    const clear = screen.getByRole("button", { name: /clear draft/ });
+    expect(clear).toBeDisabled();
+    read.mockResolvedValue({ ...page, queryId: "refreshed" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh to verify" }));
+    await waitFor(() => expect(clear).toBeEnabled());
+    fireEvent.click(clear);
+    expect(editSession.getState().owner).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "+ Add Row" })).toBeNull();
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["pending", "completed"])("invalidates a %s verification if the table layout changes and returns", async (phase) => {
+    const platform = getPlatform();
+    const page = makePageResult([]);
+    const refresh = deferred<QueryExecutionResult>();
+    const read = vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page);
+    vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["INSERT INTO orders DEFAULT VALUES"], insertCount: 1, updateCount: 0, deleteCount: 0,
+    });
+    const save = vi.spyOn(platform, "saveNetworkTableChanges").mockRejectedValue({ kind: "outcomeUnknown" });
+    const { changeTable } = renderPreview();
+    const add = screen.getByRole("button", { name: "+ Add Row" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Save" }));
+    const verify = () => screen.getByRole("button", { name: "Refresh to verify" });
+    const resume = () => screen.getByRole("button", { name: /return to draft/ });
+    await waitFor(() => expect(verify()).toBeEnabled());
+    read.mockReturnValueOnce(refresh.promise);
+    fireEvent.click(verify());
+    if (phase === "completed") {
+      refresh.resolve(page);
+      await waitFor(() => expect(resume()).toBeEnabled());
+    }
+    changeTable({ ...ordersTable, columns: ordersTable.columns.slice(0, 3) });
+    expect(screen.getByRole("alert")).toHaveTextContent(/columns or row key changed/);
+    changeTable(ordersTable);
+    if (phase === "pending") refresh.resolve(page);
+    await waitFor(() => expect(verify()).toBeEnabled());
+    expect(resume()).toBeDisabled();
+    expect(screen.getByRole("button", { name: /clear draft/ })).toBeDisabled();
+    fireEvent.click(verify());
+    await waitFor(() => expect(resume()).toBeEnabled());
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the original connection revision to check one row by key without exposing draft values as database values", async () => {
+    const platform = getPlatform();
+    const before = makePageResult([[
+      { kind: "text", value: "101", truncated: false }, { kind: "text", value: "before", truncated: false },
+      { kind: "null" }, { kind: "null" },
+    ]]);
+    const read = vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(before);
+    vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE orders SET note = 'draft' WHERE id = 101"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    const save = vi.spyOn(platform, "saveNetworkTableChanges").mockRejectedValue({ kind: "outcomeUnknown", message: "unknown" });
+    const readRow = vi.spyOn(platform, "fetchNetworkTableRow")
+      .mockRejectedValueOnce(new Error("row missing"))
+      .mockResolvedValue({ columns: [{ name: "note", databaseType: "text" }], cells: [{ kind: "text", value: "current", truncated: false }] });
+    renderPreview();
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "before" }));
+    const drawer = screen.getByRole("region", { name: "Row Editor" });
+    fireEvent.change(within(drawer).getByLabelText("note"), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    const confirm = await screen.findByRole("button", { name: "Confirm Save" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    fireEvent.click(await screen.findByText("Review attempted SQL (1)"));
+    expect(screen.getByRole("cell", { name: "before" })).toBeVisible();
+    expect(readRow).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Read current row by key" }));
+    expect(await screen.findByText(/Verify the change manually/)).toBeVisible();
+    expect(readRow).toHaveBeenCalledWith({
+      sourceId: pgSnapshot.sourceId, schema: "public", table: "orders", profileUpdatedAt: defaultEditTarget.profileUpdatedAt,
+      key: [{ column: "id", databaseType: "int8", value: { kind: "number", value: "101" } }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Read current row by key" }));
+    expect(await screen.findByText("current")).toBeVisible();
+    read.mockRejectedValueOnce(new Error("Read failed"));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh to verify" }));
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    expect(screen.queryByText("current")).toBeNull();
+    expect(screen.getByRole("button", { name: /return to draft/ })).toBeDisabled();
+    expect(save).toHaveBeenCalledTimes(1);
   });
 
   it("preserves pre-reload original cell values for optimistic locking across reload + second edit, and supports Escape focus restore", async () => {

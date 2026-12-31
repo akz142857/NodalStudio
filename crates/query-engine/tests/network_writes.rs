@@ -276,6 +276,21 @@ async fn postgres_stale_original_rolls_back_the_entire_edit_batch() {
     )
     .await;
     let values: Vec<String> = sqlx::query_scalar(READ).fetch_all(&pool).await.unwrap();
+    // After re-reading the originals, a fresh preview can be submitted.
+    let saved = save_network_table_changes_postgres(
+        &pool,
+        DB,
+        "public",
+        "qa_row_edit",
+        &["id".into()],
+        &columns(),
+        &edits()[..1],
+    )
+    .await
+    .unwrap();
+    let confirmed: Vec<String> = sqlx::query_scalar(READ).fetch_all(&pool).await.unwrap();
+    assert_eq!(saved.updated, 1);
+    assert_eq!(confirmed, ["local", "v2"]);
     sqlx::query(DROP_TABLE).execute(&pool).await.unwrap();
     assert!(
         matches!(result, Err(TableMutationError::ConcurrencyConflict)),
@@ -308,10 +323,80 @@ async fn mysql_stale_original_rolls_back_the_entire_edit_batch() {
     )
     .await;
     let values: Vec<String> = sqlx::query_scalar(READ).fetch_all(&pool).await.unwrap();
+    // After re-reading the originals, a fresh preview can be submitted.
+    let saved = save_network_table_changes_mysql(
+        &pool,
+        DB,
+        DB,
+        "qa_row_edit",
+        &["id".into()],
+        &columns(),
+        &edits()[..1],
+    )
+    .await
+    .unwrap();
+    let confirmed: Vec<String> = sqlx::query_scalar(READ).fetch_all(&pool).await.unwrap();
+    assert_eq!(saved.updated, 1);
+    assert_eq!(confirmed, ["local", "v2"]);
     sqlx::query(DROP_TABLE).execute(&pool).await.unwrap();
     assert!(
         matches!(result, Err(TableMutationError::ConcurrencyConflict)),
         "{result:?}"
     );
     assert_eq!(values, ["v1", "v2"]);
+}
+
+// Delay only the deferred COMMIT phase beyond the engine's acknowledgement
+// deadline. A second session can observe a committed change after the caller
+// has already received OutcomeUnknown. Replaying the edit would be unsafe.
+#[tokio::test]
+#[ignore = "requires NODAL_PG_WRITE_TEST_URL pointing at a disposable nodalstudio_test"]
+async fn postgres_table_save_can_commit_after_acknowledgement_timeout() {
+    let pool = postgres_fixture().await;
+    sqlx::raw_sql(
+        "CREATE TABLE qa_late_commit (id BIGINT PRIMARY KEY, status TEXT NOT NULL);
+         INSERT INTO qa_late_commit VALUES (1, 'v1');
+         CREATE FUNCTION qa_defer_reply() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_sleep(6);
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER delay_commit AFTER UPDATE ON qa_late_commit
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION qa_defer_reply()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = save_network_table_changes_postgres(
+        &pool,
+        DB,
+        "public",
+        "qa_late_commit",
+        &["id".into()],
+        &columns(),
+        &edits()[..1],
+    )
+    .await;
+    let observed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status: String = sqlx::query_scalar("SELECT status FROM qa_late_commit WHERE id=1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if status == "local" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    sqlx::raw_sql("DROP TABLE qa_late_commit; DROP FUNCTION qa_defer_reply()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, Err(TableMutationError::OutcomeUnknown)),
+        "{response:?}"
+    );
+    observed.expect("the first save should commit even without an acknowledgement");
 }

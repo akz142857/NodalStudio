@@ -214,6 +214,24 @@ describe("ViewDesigner", () => {
     expect(onDdlCommitted).toHaveBeenCalled();
   });
 
+  it("compares generated definitions without publishing a conflicting local edit", () => {
+    const { platform, executeViewDdl } = makePlatform(pgSnapshot);
+    const props = { platform, mode: "edit", schema: "public", ddlTarget: pgTarget, readOnlyLock: false } as const;
+    const { rerender } = render(<Harness {...props} snapshot={pgSnapshot} view={pgView} />);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    fireEvent.click(screen.getByLabelText("Security barrier"));
+
+    const changed = { ...pgView, definition: "SELECT 42 AS upstream" };
+    rerender(<Harness {...props} snapshot={{ ...pgSnapshot, id: "new" }} view={changed} />);
+    fireEvent.click(screen.getByRole("button", { name: "Compare definitions" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Compare definitions" }));
+    expect(dialog.getByLabelText("Current snapshot · generated SQL")).toHaveTextContent(changed.definition);
+    expect(dialog.getByLabelText("Local draft · generated SQL")).toHaveTextContent("security_barrier = true");
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("button", { name: "Save View" })).toBeDisabled();
+    expect(executeViewDdl).not.toHaveBeenCalled();
+  });
+
   it("supports refreshing and PROD-gated dropping a PostgreSQL materialized view", async () => {
     const { platform, executeViewDdl } = makePlatform(pgSnapshot);
     const onViewDropped = vi.fn();

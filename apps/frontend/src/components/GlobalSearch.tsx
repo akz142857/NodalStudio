@@ -24,6 +24,7 @@ export interface GlobalSearchProps {
   canOpenInQuery: boolean;
   t: Translate;
   onLocate: (result: SchemaSearchResult) => void;
+  onPreviewTable?: (result: SchemaSearchResult) => void;
   onShowRelated: (table: TableDefinition) => void;
   onOpenInQuery: (result: SchemaSearchResult) => void;
   onSaveAlias?: (input: SavePersonalAlias) => Promise<PersonalAlias>;
@@ -55,11 +56,12 @@ function formatAssetMatch(assetMatch: NonNullable<SchemaSearchResult["assetMatch
 }
 
 /** Toolbar schema search; owns its keystroke state so typing does not re-render the workspace. */
-export function GlobalSearch({ store, inputRef, snapshot, context, showActions, canOpenInQuery, t, onLocate, onShowRelated, onOpenInQuery, onSaveAlias, onUndoAlias, onChooseAliasTable, onOpenGitHubUrl }: GlobalSearchProps) {
+export function GlobalSearch({ store, inputRef, snapshot, context, showActions, canOpenInQuery, t, onLocate, onPreviewTable, onShowRelated, onOpenInQuery, onSaveAlias, onUndoAlias, onChooseAliasTable, onOpenGitHubUrl }: GlobalSearchProps) {
   const query = useSchemaSearch(store, (state) => state.query);
   const open = useSchemaSearch(store, (state) => state.open);
   const { setQuery, setOpen } = store.getState();
   const searchListId = useId();
+  const openTableResult = onPreviewTable ?? onLocate;
   const panel = useRef<HTMLDivElement>(null);
   const results = useRef<HTMLDivElement>(null);
   const pointerSelection = useRef(false);
@@ -220,6 +222,9 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
     : -1;
   const searchIndex = rawSearchIndex >= 0 ? rawSearchIndex : 0;
   const selectedSearchResult = githubOptionSelected ? undefined : schemaSearchResults[searchIndex];
+  const previewTarget = showSearchResults && onPreviewTable && selectedSearchResult
+    ? objectLabel(selectedSearchResult.table.key) : undefined;
+  const showTableActions = showActions && !frequent;
   const searchMatch = selectedSearchResult?.match;
   const hasOptions = hasGitHubOption || schemaSearchResults.length > 0;
   const totalOptions = (hasGitHubOption ? 1 : 0) + schemaSearchResults.length;
@@ -267,6 +272,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         aria-expanded={showSearchResults && hasOptions}
         aria-controls={showSearchResults && hasOptions ? searchListId : undefined}
         aria-activedescendant={activeSearchOption}
+        aria-describedby={previewTarget ? `${searchListId}-preview` : undefined}
         placeholder={t("navigation.searchTableFieldOrTerm")}
         value={query}
         onFocus={() => { pointerSelection.current = false; setRowMenu(undefined); if (!open) setActiveRow(undefined); setOpen(true); }}
@@ -307,12 +313,12 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
             openGitHubReference();
           } else if (event.key === "Enter" && showSearchResults && selectedSearchResult) {
             event.preventDefault();
-            choose(selectedSearchResult, () => onLocate(selectedSearchResult));
+            choose(selectedSearchResult, () => openTableResult(selectedSearchResult));
           }
         }}
         disabled={!snapshot && !onOpenGitHubUrl}
       />
-      {showSearchResults ? <div ref={panel} className="global-search-panel ds-surface">
+      {showSearchResults ? <div ref={panel} className="global-search-panel ds-surface" data-preview={onPreviewTable ? "" : undefined}>
         {snapshot && !hasGitHubOption ? (
           <div className="global-search-scope">{frequent ? t("navigation.frequentTables") : t("navigation.searchInDatabase", { value0: snapshot.database.name })}</div>
         ) : null}
@@ -356,6 +362,10 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
             schemaSearchResults.length ? schemaSearchResults.map((result, index) => {
               const id = objectId(result.table.key);
               const label = objectLabel(result.table.key);
+              const detail = result.alias ? t("searchAlias.match", { value0: result.alias })
+                : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
+                : result.semanticMatch ? t("navigation.searchSemanticMatch")
+                : undefined;
               const remembered = activeSaved?.record.tableKey === id;
               const canRemember = !githubOptionSelected && index === searchIndex && aliasAllowed;
               return <div key={id} className="global-search-row" role="presentation"
@@ -365,14 +375,14 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
                 } : undefined}>
                 <button type="button" role="option" id={`${searchListId}-${index}`} tabIndex={-1}
                   aria-selected={!githubOptionSelected && index === searchIndex}
+                  title={onPreviewTable ? label : undefined}
                   onPointerMove={() => { pointerSelection.current = true; select(result); }}
                   onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => choose(result, () => onLocate(result))}>
-                  <strong>{result.table.key.name}</strong>
-                  <span>{result.alias ? t("searchAlias.match", { value0: result.alias })
-                    : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
-                    : result.semanticMatch ? t("navigation.searchSemanticMatch")
-                    : <>{result.schema}{result.matchingColumns.length ? ` · ${result.matchingColumns.slice(0, 3).join(", ")}` : ""}</>}</span>
+                  onClick={() => choose(result, () => openTableResult(result))}>
+                  <strong>{result.table.key.name}</strong>{" "}
+                  <span>{detail
+                    ? onPreviewTable ? `${result.schema} · ${detail}` : detail
+                    : [result.schema, result.matchingColumns.slice(0, 3).join(", ")].filter(Boolean).join(" · ")}</span>
                 </button>
                 {canRemember && !remembered && <button type="button" className="global-search-alias-action" disabled={busy}
                   title={t("searchAlias.rememberFor", { value0: label })} aria-label={t("searchAlias.rememberFor", { value0: label })}
@@ -395,6 +405,10 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         </div>
         {error?.snapshot === snapshot && error && <div className="global-search-context" role="alert"><p>{error.message}</p></div>}
         {selectedSearchResult ? <div className="global-search-context">
+          {previewTarget && <div className="global-search-preview" id={`${searchListId}-preview`}>
+            <strong title={previewTarget}>{previewTarget}</strong>{" "}
+            <span>{t("navigation.searchPreviewTableHint")}</span>
+          </div>}
           {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias })
             : selectedSearchResult.assetMatch ? formatAssetMatch(selectedSearchResult.assetMatch, t)
             : selectedSearchResult.semanticMatch ? t("navigation.searchSemanticMatch")
@@ -404,9 +418,10 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
                 value1: searchMatch.terms.join(", "),
               })
               : t(selectedSearchResult.nameMatch ? "navigation.searchNameMatch" : "navigation.searchFieldMatch")}</p>}
-          {showActions && !frequent && <div className="global-search-actions">
-            <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => choose(selectedSearchResult, () => onShowRelated(selectedSearchResult.table))}>{t("navigation.showRelatedTables")}</button>
-            {canOpenInQuery
+          {(onPreviewTable || showTableActions) && <div className="global-search-actions">
+            {onPreviewTable && <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => choose(selectedSearchResult, () => onLocate(selectedSearchResult))}>{t("navigation.locateInModel")}</button>}
+            {showTableActions && <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => choose(selectedSearchResult, () => onShowRelated(selectedSearchResult.table))}>{t("navigation.showRelatedTables")}</button>}
+            {showTableActions && canOpenInQuery
               ? <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => choose(selectedSearchResult, () => onOpenInQuery(selectedSearchResult))}>{t("navigation.useSearchResultInQuery")}</button> : null}
           </div>}
         </div> : null}
