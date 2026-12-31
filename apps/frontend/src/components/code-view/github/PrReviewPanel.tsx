@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
 import { parseGitHubError, type GitHubTaskItem } from "../../../platform/github";
+import { useCodeExitGuard } from "../use-code-exit-guard";
 import type { PrFeedback } from "./pr-feedback";
 import {
   originalUrl, readReview, requiredChecks, sendReview, threadFeedback,
@@ -21,6 +22,35 @@ interface Props {
 }
 
 type Draft = { kind: "review" } | { kind: "reply" | "resolve"; thread: ReviewThread };
+type DetachedDraft = { body: string; attempted: boolean };
+const RecoverDraft = createContext<((draft: DetachedDraft) => void) | undefined>(undefined);
+
+// Account refresh resets the detail query and can unmount the entire PR while
+// typing. Keep only the user's own text. Never transfer the former PR or sender.
+export function ReviewDraftBoundary({ children }: { children: ReactNode }) {
+  const [copy, setCopy] = useState<DetachedDraft>();
+  const { t } = useI18n();
+  const field = useRef<HTMLTextAreaElement>(null);
+  const select = () => { field.current?.focus(); field.current?.select(); };
+  useCodeExitGuard(!!copy, select);
+  return <RecoverDraft.Provider value={setCopy}>
+    {children}
+    {copy && <ModalSurface label={t("prReview.detached")} onDismiss={select}>
+      <div className="code-task-modal pr-review-composer ds-surface">
+        <label className="code-task-modal-field">
+          {t("prReview.detached")}
+          <textarea ref={field} data-modal-focus readOnly value={copy.body} />
+        </label>
+        {copy.attempted && <div role="alert">{t("prReview.checkSent")}</div>}
+        <div className="pr-review-bar">
+          <Button onClick={select}>{t("prReview.selectText")}</Button>
+          <Button variant="danger" onClick={() => setCopy(undefined)}>{t("codeReview.discardDraftConfirm")}</Button>
+        </div>
+      </div>
+    </ModalSurface>}
+  </RecoverDraft.Provider>;
+}
+
 interface Preview {
   draft: Draft;
   item: GitHubTaskItem;
@@ -75,11 +105,33 @@ function Composer({ session, stale, onCancel, onSent, openExternal }: {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<"changed" | "unconfirmed">();
   const sent = useRef(false);
+  const dismissed = useRef(false);
+  const recover = useContext(RecoverDraft);
+  const preserveText = useEffectEvent(() => {
+    if (!dismissed.current && body.trim()) recover?.({ body, attempted: sent.current });
+  });
+  useLayoutEffect(() => () => preserveText(), []);
+  const close = () => { dismissed.current = true; onCancel(!!error); };
   const label = t(`prReview.${draft.kind}`);
   const warning = error ?? (stale && !sending ? "draftChanged" : undefined);
-  const cancel = () => { if (!sending) onCancel(!!error); };
+  const [discarding, setDiscarding] = useState(false);
+  const controls = useRef<HTMLDivElement>(null);
+  const dirty = !!body.trim();
+  useCodeExitGuard(dirty || sending, () => { if (!sending) setDiscarding(true); });
+  const cancel = () => {
+    if (sending) return;
+    if (dirty) setDiscarding(!discarding);
+    else close();
+  };
+  useLayoutEffect(() => {
+    if (discarding) controls.current?.querySelector("button")?.focus();
+    else if (dirty) {
+      const form = controls.current?.parentElement;
+      (form?.querySelector("textarea") ?? controls.current?.querySelector("button"))?.focus();
+    }
+  }, [discarding, dirty]);
   async function submit() {
-    if (!preview || sent.current || error || stale) return;
+    if (!preview || sent.current || error || stale || discarding) return;
     sent.current = true;
     setSending(true);
     const action: ReviewAction = { kind: draft.kind };
@@ -93,6 +145,7 @@ function Composer({ session, stale, onCancel, onSent, openExternal }: {
       setSending(false);
       return;
     }
+    dismissed.current = true;
     onSent();
   }
 
@@ -108,19 +161,25 @@ function Composer({ session, stale, onCancel, onSent, openExternal }: {
         : preview && !warning ? <pre>{body}</pre>
         : <label className="code-task-modal-field">
           {t("prReview.compose")}
-          <textarea data-modal-focus value={body} readOnly={!!warning} maxLength={8000} onChange={e => setBody(e.currentTarget.value)} />
+          <textarea data-modal-focus value={body} readOnly={!!warning || discarding} maxLength={8000} onChange={e => setBody(e.currentTarget.value)} />
         </label>}
       {warning && <div role="alert">{t(warning === "draftChanged" && draft.kind === "resolve" ? "prReview.changed" : `prReview.${warning}`)}
         <Button size="small" onClick={() => openExternal(item.url)}>{t("codeReview.tasks.openOnGitHub")}</Button>
       </div>}
-      <div className="pr-review-bar">
-        <Button data-modal-focus={draft.kind === "resolve" ? "" : undefined} disabled={sending} onClick={cancel}>
-          {t(warning ? "codeReview.editor.close" : "codeReview.cancel")}
-        </Button>
-        {!warning && (preview ? <>
-          {draft.kind !== "resolve" && <Button disabled={sending} onClick={() => setPreview(false)}>{t("prReview.edit")}</Button>}
-          <Button variant="primary" busy={sending} onClick={() => void submit()}>{t("prReview.confirm")}</Button>
-        </> : <Button variant="primary" disabled={!body.trim()} onClick={() => setPreview(true)}>{t("prReview.preview")}</Button>)}
+      <div className="pr-review-bar" ref={controls}>
+        {discarding ? <>
+          <span role="alert">{t("prReview.discard")}</span>
+          <Button onClick={cancel}>{t("prReview.keep")}</Button>
+          <Button variant="danger" onClick={close}>{t("codeReview.discardDraftConfirm")}</Button>
+        </> : <>
+          <Button data-modal-focus={draft.kind === "resolve" ? "" : undefined} disabled={sending} onClick={cancel}>
+            {t(warning ? "codeReview.editor.close" : "codeReview.cancel")}
+          </Button>
+          {!warning && (preview ? <>
+            {draft.kind !== "resolve" && <Button disabled={sending} onClick={() => setPreview(false)}>{t("prReview.edit")}</Button>}
+            <Button variant="primary" busy={sending} onClick={() => void submit()}>{t("prReview.confirm")}</Button>
+          </> : <Button variant="primary" disabled={!dirty} onClick={() => setPreview(true)}>{t("prReview.preview")}</Button>)}
+        </>}
       </div>
     </div>
   </ModalSurface>;

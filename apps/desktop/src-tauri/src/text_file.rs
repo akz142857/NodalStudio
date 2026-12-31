@@ -110,7 +110,20 @@ pub(crate) fn publish_new(from: &Dir, name: &str, to: &Dir, target: &str) -> Res
                 "write".into()
             }
         });
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let handle = |dir: &Dir| dir.try_clone().map(Dir::into_std_file).map_err(|_| "write");
+        windows_fs::rename_exclusive(&handle(from)?, name, &handle(to)?, target).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                || to.symlink_metadata(target).is_ok()
+            {
+                "exists".into()
+            } else {
+                "write".into()
+            }
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         if to.symlink_metadata(target).is_ok() {
             return Err("exists".into());

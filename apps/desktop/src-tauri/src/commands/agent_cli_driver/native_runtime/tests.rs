@@ -300,12 +300,14 @@ done
     };
     let mut writer = None;
     let mut pid = None;
-    for round in 0..2 {
+    // Host pressure may intentionally disable reuse during concurrent builds.
+    // Exercise eviction, then retention and reuse with deterministic budgets.
+    for round in 0..3 {
         let mut conn = req.connect("turn", &mut writer).await.unwrap();
-        assert_eq!(conn.warm, round == 1);
-        if round == 0 {
+        assert_eq!(conn.warm, round == 2);
+        if round == 1 {
             pid = conn.child.id();
-        } else {
+        } else if round == 2 {
             assert_eq!(pid, conn.child.id());
         }
         let events = Mutex::new(vec![]);
@@ -317,10 +319,18 @@ done
             .unwrap();
         assert_eq!(result.content, "AB");
         assert_eq!(events.into_inner().unwrap(), ["session", "delta", "delta"]);
-        conn.release(writer.as_ref());
+        let capacity = usize::from(round != 0);
+        conn.release_with_budget(
+            writer.as_ref(),
+            Budget {
+                capacity,
+                prepares: capacity,
+            },
+        );
         drop(writer.take());
-        if round == 0 {
+        if round < 2 {
             writer = Some(SessionWriter::for_turn(req.tool, req.profile, "native-test").unwrap());
+            assert_eq!(writer.as_ref().unwrap().1.is_some(), round == 1);
         }
     }
     drop(SessionWriter::acquire_for_profile(req.tool, req.profile, "native-test").unwrap());

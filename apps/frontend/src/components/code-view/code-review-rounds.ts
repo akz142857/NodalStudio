@@ -153,6 +153,9 @@ export async function validateRoundAttachments(attachments: readonly AgentDraftA
   if (!project || resolveCodeProjectRepoKey(project) !== target.repoKey) throw new Error("scope");
   const rounds = readRounds(true);
   const submitted = tracked.map(a => rounds.find(r => r.id === a.meta.roundId));
+  // A queued batch may have outlived a new draft for the same feedback.
+  // Reconfirm the entire batch rather than silently changing the reviewed excerpt.
+  if (submitted.some(round => !round || supersededItems(round, rounds).size)) throw new Error("stale");
   if (!target.taskId && submitted.some(r => r?.taskId && !r.pull)) {
     const active = (await listAgentTasks(target.repoKey)).filter(task => task.stage !== "done"
       && task.repoKey === target.repoKey && task.deviceWorktreePath

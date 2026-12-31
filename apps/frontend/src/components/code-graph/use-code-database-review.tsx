@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -33,6 +33,25 @@ function unavailable(options: Options) {
   if (offline && profile.databaseType !== "sqlite") return "offline";
 }
 
+function endpoint(profile?: DataSourceProfile) {
+  if (!profile) return null;
+  const ssh = profile.security?.ssh;
+  return [profile.id, profile.updatedAt, profile.serverSourceId, profile.connectionSync?.originId,
+    profile.databaseType, profile.host, profile.port, profile.database, profile.username, profile.sqlite?.path,
+    ssh?.host, ssh?.port, ssh?.username];
+}
+
+// A synchronized connection can change endpoints without changing updatedAt.
+// Keep endpoint details out of query keys and retire old evidence even on A → B → A.
+function useVisitBinding({ projectId, snapshot, profile, parent, environment }: Options, reason?: string) {
+  const session = useId();
+  const identity = JSON.stringify([projectId, snapshot?.sourceId, snapshot?.id, snapshot?.fingerprint,
+    endpoint(profile), endpoint(parent), environment, reason]);
+  const [current, setCurrent] = useState({ identity, revision: 0 });
+  if (current.identity !== identity) setCurrent({ identity, revision: current.revision + 1 });
+  return session + "/" + current.revision;
+}
+
 // Build an index only for snapshots opened from a reference, never on the editing path.
 const indexes = new WeakMap<DatabaseSnapshot, ReadonlyMap<string, TableDefinition | undefined>>();
 function lookup(snapshot: DatabaseSnapshot, name: string) {
@@ -58,7 +77,7 @@ export function useCodeDatabaseReview(options: Options) {
   const [visit, setVisit] = useState<Visit>();
   const api = platform.codeDatabase;
   const reason = unavailable(options);
-  const binding = JSON.stringify([projectId, snapshot?.sourceId, snapshot?.id, profile?.updatedAt, parent?.id, parent?.updatedAt, environment, reason]);
+  const binding = useVisitBinding(options, reason);
   const bridge: Bridge | undefined = api && snapshot && projectId ? {
     api, snapshot, binding, sourceLabel: profile?.displayName, lookup: name => lookup(snapshot, name),
     open(origin, table, column) {

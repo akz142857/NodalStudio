@@ -177,6 +177,9 @@ export function classifyUpdateBusyCommand(command: string): UpdateBusyOperationC
   }
   if (
     command.startsWith("code_review_git_")
+    || command === "code_review_pr_closeout"
+    || command === "resolve_code_review_conflict"
+    || command === "stage_code_review_hunks"
     || command.startsWith("github_")
     || command === "code_review_create_managed_worktree"
     || command === "code_review_remove_managed_worktree"

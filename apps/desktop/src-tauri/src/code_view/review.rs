@@ -3791,7 +3791,7 @@ pub(crate) async fn resolve_code_review_file_path(
     relative
 }
 
-fn normalize_local_path(path: PathBuf) -> PathBuf {
+pub(super) fn normalize_local_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(raw) = path.to_str() {

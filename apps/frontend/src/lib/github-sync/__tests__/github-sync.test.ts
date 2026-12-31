@@ -829,6 +829,42 @@ describe("hooks", () => {
     expect(delta()).toBe("ci_fail");
   });
 
+  it.each(["detail", "poll"])("updates a mounted %s after another view observes a later failure", async first => {
+    const target = { host: "github.com", owner: "acme", repo: "nodal", kind: "pr" as const, number: 42, accountId: "alice", seedFromCache: false };
+    const passed = makeStatusSnapshot({ checkState: "success", checksVerified: true, checksSyncedAt: "2026-12-06T12:05:01Z" });
+    const failed = makeStatusSnapshot({ ...passed, checkState: "failure",
+      checks: [{ name: "CI", status: "completed", conclusion: "failure", detailsUrl: null }] });
+    const asDetail = (status: GitHubTaskStatusSnapshot) => ({
+      item: makeTaskItem({ checkState: status.checkState, updatedAt: status.updatedAt }),
+      body: "discussion", comments: [], hasHiddenHtmlComments: false, linkedPrs: [],
+      checks: status.checks, fetchedAt: status.fetchedAt, fromCache: false,
+    });
+    mockGithubGetTaskStatus.mockResolvedValue(passed);
+    mockGithubGetTaskDetail.mockResolvedValue(asDetail(passed));
+    const wrapper = createWrapper(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+    const detail = renderHook(() => useGitHubTaskDetailSync(target), { wrapper }).result;
+    const poll = renderHook(() => useGitHubTaskStatusSync({ ...target, pollChecks: true }), { wrapper }).result;
+    await waitFor(() => {
+      expect(detail.current.data?.item.checkState).toBe("success");
+      expect(poll.current.data?.checkState).toBe("success");
+    });
+    if (first === "detail") {
+      mockGithubGetTaskStatus.mockResolvedValueOnce(failed);
+      await act(() => poll.current.refreshNow());
+    } else {
+      mockGithubGetTaskDetail.mockResolvedValueOnce(asDetail(failed));
+      await act(() => detail.current.refreshNow());
+    }
+    await waitFor(() => {
+      expect(detail.current.data?.item.checkState).toBe("failure");
+      expect(poll.current.data?.checkState).toBe("failure");
+    });
+    expect(poll.current.data?.checks).toEqual(failed.checks);
+    expect(poll.current.data?.checksSyncedAt).toBeTruthy();
+    expect(detail.current.data?.checks).toEqual(failed.checks);
+    expect(detail.current.data?.body).toBe("discussion");
+  });
+
   it("does not replay a green result if another view finds a failure during a metadata refresh", async () => {
     const store = useGitHubSyncStore.getState();
     const passed = makeStatusSnapshot({ checkState: "success", checksVerified: true, checksSyncedAt: "2026-12-06T12:05:01Z" });

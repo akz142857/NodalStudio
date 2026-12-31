@@ -2,7 +2,7 @@
 #![cfg(windows)]
 
 use std::{fs::File, io, os::windows::ffi::OsStrExt, path::Path, ptr};
-use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW};
 
 fn sibling(dir: &Path, name: &str) -> io::Result<Vec<u16>> {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', ':', '\0']) {
@@ -14,6 +14,26 @@ fn sibling(dir: &Path, name: &str) -> io::Result<Vec<u16>> {
         .encode_wide()
         .chain([0])
         .collect())
+}
+
+/// Move an entry only if the target name is still free at publication.
+///
+/// # Errors
+///
+/// Returns an error for invalid directories or names, an existing target,
+/// a move across volumes, or another filesystem error.
+pub fn rename_exclusive(from: &File, name: &str, to: &File, target: &str) -> io::Result<()> {
+    if !from.metadata()?.is_dir() || !to.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let source = sibling(&winx::file::get_file_path(from)?, name)?;
+    let destination = sibling(&winx::file::get_file_path(to)?, target)?;
+    // SAFETY: Both UTF-16 paths are NUL terminated and live through the
+    // synchronous call. Zero flags disallow replacement and copy/delete.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Replace a file in an already opened directory, retaining the displaced
@@ -62,6 +82,37 @@ mod tests {
             assert!(sibling(dir, path).is_err());
         }
         assert!(sibling(dir, "说明.md").is_ok());
+    }
+
+    #[test]
+    fn exclusive_rename_keeps_a_competing_destination_and_the_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = |path: &Path| {
+            File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        };
+        let destination = temp.path().join("目标");
+        fs::create_dir(&destination).unwrap();
+        let from = open(temp.path());
+        let to = open(&destination);
+        let file = temp.path().join("说明.md");
+        fs::write(&file, "original").unwrap();
+        fs::write(destination.join("existing"), "other").unwrap();
+        assert!(rename_exclusive(&from, "说明.md", &to, "existing").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(
+            fs::read_to_string(destination.join("existing")).unwrap(),
+            "other"
+        );
+        rename_exclusive(&from, "说明.md", &to, "new").unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join("new")).unwrap(),
+            "original"
+        );
+        assert!(!file.exists());
     }
 
     #[test]

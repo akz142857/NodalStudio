@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
+import { useGitHubSyncStore } from "../../lib/github-sync/delta-store";
+import { refreshDeliveryChecks } from "../../lib/github-sync/hooks";
 import { githubGetTaskStatus, type GitHubTaskStatusSnapshot } from "../../platform/github";
 import { selectWorkspaceGeneration } from "../../platform/workspace-storage";
 import type { CodeReviewPlatform } from "../../platform/code-review";
@@ -21,6 +23,7 @@ const snapshot = {
 
 afterEach(() => {
   cleanup();
+  useGitHubSyncStore.getState().resetAll();
   vi.resetAllMocks();
   localStorage.clear();
   selectWorkspaceGeneration(null);
@@ -85,6 +88,28 @@ it("loads on demand and drops the previous result immediately on refresh or chec
   fireEvent.click(screen.getByText("Open comments (1)"));
   expect(props.onComments).toHaveBeenCalledOnce();
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("reflects later CI failures from the same account and invalidates a changed PR head", async () => {
+  const failed = { ...snapshot, checkState: "failure", checks: [{ ...check, conclusion: "failure" }] };
+  vi.mocked(githubGetTaskStatus).mockResolvedValueOnce(snapshot).mockResolvedValueOnce(failed)
+    .mockResolvedValueOnce(failed).mockResolvedValueOnce({ ...snapshot, headSha: "different" });
+  const { props } = fixture();
+  fireEvent.click(screen.getByText("Delivery checks"));
+  expect(await screen.findByText(/All checks reported/)).toBeVisible();
+  const refresh = async (accountId: string) => {
+    await act(async () => {
+      await refreshDeliveryChecks({ ...props.pr!, accountId, kind: "pr" }, new AbortController().signal);
+    });
+  };
+  await refresh("other");
+  expect(screen.getByText(/All checks reported/)).toBeVisible();
+  await refresh("active");
+  expect(await screen.findByText(/Checks failed or stopped/)).toBeVisible();
+  expect(screen.getByText(/build · failure/)).toBeVisible();
+  await refresh("active");
+  expect(await screen.findByText(/The PR changed/)).toBeVisible();
+  expect(screen.queryByText(/All checks reported/)).toBeNull();
 });
 
 it("keeps offline checks local and reports storage issues", async () => {

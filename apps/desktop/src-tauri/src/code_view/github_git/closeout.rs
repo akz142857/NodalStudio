@@ -7,7 +7,7 @@ use super::{
     validate_git_branch_name, validate_git_remote_name, verify_managed_worktree_target,
 };
 use crate::{
-    code_view::managed_worktree::WORKTREE_ACTIVITY_GATE,
+    code_view::{managed_worktree::WORKTREE_ACTIVITY_GATE, review::normalize_local_path},
     github::{
         GitHubState, client::closeout::MergedPull, commands::verify_merged_pull,
         types::GitHubManagedWorktreeRecord,
@@ -195,12 +195,59 @@ fn contains(repo: &Repository, descendant: &str, ancestor: &str) -> bool {
     repo.find_commit(d).is_ok() && (a == d || repo.graph_descendant_of(d, a).unwrap_or(false))
 }
 
+// Keep canonical paths for identity checks. Git for Windows cannot consume
+// the verbatim prefix returned by std::fs::canonicalize as a worktree argument.
+fn git_worktree_path(path: &Path) -> Result<String, String> {
+    let normalized = normalize_local_path(path.to_owned());
+    if !normalized.is_absolute() {
+        return Err(VERIFY.into());
+    }
+    normalized
+        .into_os_string()
+        .into_string()
+        .map_err(|_| VERIFY.into())
+}
+
+fn matches_recorded_path(canonical: &Path, recorded: &Path) -> bool {
+    canonical == recorded || normalize_local_path(canonical.to_owned()) == recorded
+}
+
+// Git detaches HEAD during rebase and bisect but still reserves the branch.
+// update-ref checks the expected oid, not whether a linked checkout needs it.
+fn branch_reserved(checkout: &Repository, branch: &str) -> Result<bool, String> {
+    let reference = format!("refs/heads/{branch}");
+    for name in [
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+        "rebase-merge/update-refs",
+        "BISECT_START",
+    ] {
+        let path = checkout.path().join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() && meta.len() <= 256 * 1024 => {}
+            _ => return Err(VERIFY.into()),
+        }
+        let contents = std::fs::read_to_string(path).map_err(|_| VERIFY)?;
+        if contents
+            .lines()
+            .any(|line| line == reference || (name == "BISECT_START" && line == branch))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn linked_path(repo: &Repository, branch: &str) -> Result<Option<PathBuf>, String> {
     let mut selected = None;
     for entry in &repo.worktrees().map_err(|_| VERIFY)? {
         let name = entry.map_err(|_| VERIFY)?.ok_or(VERIFY)?;
         let worktree = repo.find_worktree(name).map_err(|_| VERIFY)?;
         let checkout = Repository::open_from_worktree(&worktree).map_err(|_| VERIFY)?;
+        if branch_reserved(&checkout, branch)? {
+            return Err(VERIFY.into());
+        }
         if read_head_branch_and_sha(&checkout).0.as_deref() == Some(branch) {
             if selected.is_some() {
                 return Err(VERIFY.into());
@@ -215,7 +262,8 @@ fn linked_path(repo: &Repository, branch: &str) -> Result<Option<PathBuf>, Strin
 // detached or broken checkout that Git still knows about, entirely untouched.
 fn verify_removed(repo: &Repository, path: &Path, pull: &MergedPull) -> Result<(), String> {
     let root = repo.workdir().ok_or(VERIFY)?;
-    if verify_managed_worktree_target(root, path)? != path
+    let canonical = verify_managed_worktree_target(root, path)?;
+    if !matches_recorded_path(&canonical, path)
         || !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         || linked_path(repo, &pull.head_ref)?.is_some()
     {
@@ -233,7 +281,7 @@ fn verify_removed(repo: &Repository, path: &Path, pull: &MergedPull) -> Result<(
         let wt = repo
             .find_worktree(name.to_str().ok_or(VERIFY)?)
             .map_err(|_| VERIFY)?;
-        if canonicalize_or_normalize(wt.path()) == path {
+        if canonicalize_or_normalize(wt.path()) == canonical {
             return Err(CHANGED.into());
         }
     }
@@ -344,7 +392,7 @@ impl Activity {
         }
         let path = verify_managed_worktree_target(root, Path::new(&binding.worktree_path))?;
         let exists = path.try_exists().map_err(|_| VERIFY)?;
-        if path != Path::new(&binding.worktree_path)
+        if !matches_recorded_path(&path, Path::new(&binding.worktree_path))
             || self
                 .bindings
                 .iter()
@@ -357,7 +405,7 @@ impl Activity {
                 && self
                     .task_checkout
                     .as_ref()
-                    .is_some_and(|(_, _, p)| Path::new(p) != path))
+                    .is_some_and(|(_, _, p)| !matches_recorded_path(&path, Path::new(p))))
         {
             return Err(VERIFY.into());
         }
@@ -705,7 +753,11 @@ async fn execute(
                     return Err(CHANGED.into());
                 }
             }
-            git(root, &["worktree", "remove", "--", path]).await?;
+            let arg = git_worktree_path(Path::new(path))?;
+            if Path::new(&arg).canonicalize().map_err(|_| VERIFY)? != Path::new(path) {
+                return Err(CHANGED.into());
+            }
+            git(root, &["worktree", "remove", "--", &arg]).await?;
             let _ = crate::file_access::forget(Path::new(path));
         }
         Action::Repair if current.worktree == Availability::Repair => {
@@ -839,6 +891,21 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[cfg(windows)]
+    #[test]
+    fn worktree_arguments_drop_only_the_windows_verbatim_prefix() {
+        for (canonical, argument) in [
+            (r"\\?\C:\Users\demo\工作树 1", r"C:\Users\demo\工作树 1"),
+            (r"\\?\UNC\server\share\task", r"\\server\share\task"),
+        ] {
+            let path = Path::new(canonical);
+            assert_eq!(git_worktree_path(path).unwrap(), argument);
+            assert!(matches_recorded_path(path, Path::new(argument)));
+            assert!(matches_recorded_path(path, path));
+            assert!(!matches_recorded_path(path, Path::new(r"C:\other\task")));
+        }
+    }
+
     fn run(root: &Path, args: &[&str]) -> String {
         let result = std::process::Command::new("git")
             .current_dir(root)
@@ -962,6 +1029,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closeout_preserves_branch_reserved_by_a_paused_rebase() {
+        let (_tmp, root, request, merged) = checked_out("merge").await;
+        let path = root.parent().unwrap().join("unmanaged");
+        run(
+            &root,
+            &[
+                "worktree",
+                "add",
+                &git_worktree_path(&path).unwrap(),
+                "feature",
+            ],
+        );
+        let paused = std::process::Command::new("git")
+            .current_dir(&path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "rebase",
+                "--force-rebase",
+                "--exec",
+                "false",
+                "HEAD~1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!paused.status.success());
+        assert_eq!(run(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+        let dir = Repository::open(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("rebase-merge/head-name"))
+                .unwrap()
+                .trim(),
+            "refs/heads/feature"
+        );
+        let state = inspect(&root, &request, &merged, &Activity::default()).await;
+        assert_ne!(state.local, Availability::Ready);
+        assert_ne!(state.remote, Availability::Ready);
+    }
+
+    #[tokio::test]
     async fn retains_rewritten_and_squashed_heads() {
         for mode in ["squash", "rebase"] {
             let (_tmp, root, request, merged) = checked_out(mode).await;
@@ -1036,10 +1147,17 @@ mod tests {
             .join("task");
         run(
             &root,
-            &["worktree", "add", path.to_str().unwrap(), "feature"],
+            &[
+                "worktree",
+                "add",
+                &git_worktree_path(&path).unwrap(),
+                "feature",
+            ],
         );
         let mut binding = github
-            .record_managed_worktree(develop_binding(&path))
+            .record_managed_worktree(develop_binding(Path::new(
+                &git_worktree_path(&path).unwrap(),
+            )))
             .await
             .unwrap();
         let task = snapshot_store::UpsertWorkspaceRecord {
@@ -1143,8 +1261,8 @@ mod tests {
             head_sha: Some(request.pull.head_sha.clone()),
             updated_at: String::new(),
         });
-        let name = path.to_str().unwrap();
-        run(&root, &["worktree", "add", "--detach", name, "feature"]);
+        let name = git_worktree_path(&path).unwrap();
+        run(&root, &["worktree", "add", "--detach", &name, "feature"]);
         let moved = path.with_file_name("moved");
         fs::rename(&path, &moved).unwrap();
         assert_ne!(
@@ -1152,7 +1270,7 @@ mod tests {
             Availability::Repair
         );
         fs::rename(&moved, &path).unwrap();
-        run(&root, &["worktree", "remove", name]);
+        run(&root, &["worktree", "remove", &name]);
         active.shared.insert(path.clone());
         assert_eq!(
             inspect(&root, &request, &merged, &active).await.worktree,
@@ -1164,14 +1282,22 @@ mod tests {
         request.expected = Some(retry.clone());
         run(
             &root,
-            &["worktree", "add", moved.to_str().unwrap(), "feature"],
+            &[
+                "worktree",
+                "add",
+                &git_worktree_path(&moved).unwrap(),
+                "feature",
+            ],
         );
         assert!(
             execute(&root, &request, &retry, Action::Repair)
                 .await
                 .is_err()
         );
-        run(&root, &["worktree", "remove", moved.to_str().unwrap()]);
+        run(
+            &root,
+            &["worktree", "remove", &git_worktree_path(&moved).unwrap()],
+        );
         fs::create_dir(&path).unwrap();
         fs::write(path.join("notes"), "keep").unwrap();
         assert!(
@@ -1190,7 +1316,12 @@ mod tests {
             .join("task");
         run(
             &root,
-            &["worktree", "add", path.to_str().unwrap(), "feature"],
+            &[
+                "worktree",
+                "add",
+                &git_worktree_path(&path).unwrap(),
+                "feature",
+            ],
         );
         let mut activity = Activity::default();
         let state = inspect(&root, &request, &merged, &activity).await;

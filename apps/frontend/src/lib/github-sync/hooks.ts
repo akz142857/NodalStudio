@@ -12,6 +12,7 @@ import {
   type GitHubTaskListResponse,
   type GitHubTaskStatusSnapshot,
   type ParsedGitHubError,
+  type TaskStatusInput,
 } from "../../platform/github";
 import {
   computeAdaptiveIntervalMs,
@@ -84,6 +85,7 @@ function shouldRetryGitHubQuery(
 }
 
 function detailToStatusSnapshot(detail: GitHubTaskDetail, seed = false): GitHubTaskStatusSnapshot {
+  const verified = detail.item.kind === "pr" ? !seed && detail.item.checkState != null && detail.item.checkState !== "unknown" : undefined;
   return {
     kind: detail.item.kind,
     number: detail.item.number,
@@ -93,7 +95,10 @@ function detailToStatusSnapshot(detail: GitHubTaskDetail, seed = false): GitHubT
     assignees: detail.item.assignees,
     requestedReviewers: detail.item.requestedReviewers,
     checkState: detail.item.checkState,
-    checksVerified: detail.item.kind === "pr" ? !seed && detail.item.checkState != null && detail.item.checkState !== "unknown" : undefined,
+    checksVerified: verified,
+    // fetchedAt belongs to the primary PR request. The separate checks have
+    // only finished revalidating when the detail request resolves.
+    checksSyncedAt: verified ? new Date().toISOString() : undefined,
     checks: detail.checks,
     headSha: detail.item.headSha,
     updatedAt: detail.item.updatedAt,
@@ -102,6 +107,40 @@ function detailToStatusSnapshot(detail: GitHubTaskDetail, seed = false): GitHubT
     rateLimitRemaining: null,
     rateLimitResetAt: null,
   };
+}
+
+function withDetailChecks(detail: GitHubTaskDetail, live: GitHubTaskStatusSnapshot): GitHubTaskDetail {
+  const sameHead = Boolean(live.headSha && live.headSha === detail.item.headSha);
+  if (sameHead && detail.item.checkState === live.checkState && detail.checks === live.checks) return detail;
+  return {
+    ...detail,
+    item: { ...detail.item, checkState: sameHead ? live.checkState : "unknown" },
+    checks: sameHead ? live.checks : [],
+  };
+}
+
+// A mounted observer may finish first. Keep listening for subsequent reruns
+// from other views without replacing discussion text or merge evidence.
+export function useLiveCheckResult(itemKey: string, snapshot?: GitHubTaskStatusSnapshot) {
+  const live = useGitHubSyncStore(state => state.liveStatusByItem[itemKey]);
+  return useMemo(() => {
+    if (!snapshot || live?.checkRequestId == null || snapshot.kind !== "pr" || snapshot.number !== live.number) return snapshot;
+    if (snapshot.headSha !== live.headSha || snapshot.state !== live.state) return live;
+    return {
+      ...snapshot, checkState: live.checkState, checks: live.checks, checksVerified: live.checksVerified,
+      checksError: live.checksError, checksSyncedAt: live.checksSyncedAt,
+    };
+  }, [snapshot, live]);
+}
+
+export async function refreshDeliveryChecks(input: TaskStatusInput, signal: AbortSignal) {
+  const id = ++nextCheckRequestId;
+  const snapshot = await githubGetTaskStatus({ ...input, includeChecks: true, forceRefresh: true });
+  signal.throwIfAborted();
+  if (snapshot.kind !== "pr" || snapshot.number !== input.number) return snapshot;
+  return useGitHubSyncStore.getState().backfillTaskStatus(
+    input.host, input.owner, input.repo, snapshot, undefined, input.accountId, { id },
+  ) ?? snapshot;
 }
 
 function useThrottledFocusSync(
@@ -559,16 +598,7 @@ export function useGitHubTaskDetailSync(
           const newer = useGitHubSyncStore
             .getState()
             .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(detail), undefined, accountId, request);
-          if (newer) {
-            // Preserve the requested comments, never attach another commit's jobs to them.
-            const sameHead = Boolean(newer.headSha && newer.headSha === detail.item.headSha);
-            return {
-              ...detail,
-              item: { ...detail.item, checkState: sameHead ? newer.checkState : "unknown" },
-              checks: sameHead ? newer.checks : [],
-            };
-          }
-          return detail;
+          return newer ? withDetailChecks(detail, newer) : detail;
         } catch (err) {
           const parsed = parseGitHubError(err);
           if (!signal.aborted && parsed.code === "rate_limited") {
@@ -592,8 +622,12 @@ export function useGitHubTaskDetailSync(
     await refetch();
   }, [refetch]);
 
+  const itemKey = liveStatusKey(makeGitHubItemKey(safeHost, safeOwner, safeRepo, safeKind, safeNumber), accountId);
+  const live = useGitHubSyncStore(state => isEnabled && safeKind === "pr" ? state.liveStatusByItem[itemKey] : undefined);
+  const data = useMemo(() => queryResult.data && live?.checkRequestId != null
+    ? withDetailChecks(queryResult.data, live) : queryResult.data, [queryResult.data, live]);
   return {
-    data: queryResult.data,
+    data,
     isLoading: queryResult.isLoading,
     isFetching: queryResult.isFetching,
     error: queryResult.error,
@@ -829,7 +863,8 @@ export function useGitHubTaskStatusSync(
     [queryResult.error],
   );
   const isRateLimitPaused = isRateLimitStatePaused(rateLimit);
-  const lastSyncedAt = queryResult.data?.fetchedAt ?? null;
+  const data = useLiveCheckResult(isEnabled ? itemKey : "", queryResult.data);
+  const lastSyncedAt = data?.fetchedAt ?? null;
 
   const { refetch } = queryResult;
   const refreshNow = useCallback(async () => {
@@ -839,7 +874,7 @@ export function useGitHubTaskStatusSync(
   }, [cacheOnly, refetch]);
 
   return {
-    data: queryResult.data,
+    data,
     isLoading: queryResult.isLoading,
     isFetching: queryResult.isFetching,
     error: queryResult.error,

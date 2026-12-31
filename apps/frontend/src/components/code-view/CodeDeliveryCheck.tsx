@@ -4,7 +4,7 @@ import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeReviewGit } from "../../platform/code-review";
-import { githubGetTaskDetail, githubGetTaskStatus, type GitHubTaskItem, type TaskStatusInput } from "../../platform/github";
+import { githubGetTaskDetail, type GitHubTaskItem, type TaskStatusInput } from "../../platform/github";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { inCheckout } from "../agents/task-acceptance";
@@ -16,6 +16,8 @@ import { hasPendingCodeEdits } from "./code-edit-store";
 import { itemSources, reviewFingerprint, type RoundContext } from "./code-review-rounds";
 import { atLocation, readRounds, roundRevision, roundStoreFailed, subscribeRounds, supersededItems } from "./code-round-store";
 import { checkResult, checkTone } from "../../lib/github-sync/checks";
+import { refreshDeliveryChecks, useLiveCheckResult } from "../../lib/github-sync/hooks";
+import { liveStatusKey, makeGitHubItemKey } from "../../lib/github-sync/query-keys";
 import { matchingSample, type BoundSample } from "./delivery-samples";
 import "./code-delivery.css";
 
@@ -73,20 +75,22 @@ function PullChecks({ pr, head, accountId, offline, nonce, onInspectPr }: Pick<P
     ...queryOptions,
     queryKey: ["code-delivery-checks", pr?.host, pr?.owner, pr?.repo, pr?.number, head, accountId, nonce],
     enabled: Boolean(pr && head && !offline),
-    queryFn: () => pr && head ? githubGetTaskStatus({
+    queryFn: ({ signal }) => pr && head ? refreshDeliveryChecks({
       host: pr.host, owner: pr.owner, repo: pr.repo, number: pr.number, kind: "pr", accountId,
-      includeChecks: true, forceRefresh: true, knownHeadSha: head,
-    }) : null,
+      knownHeadSha: head,
+    }, signal) : null,
   });
+  const itemKey = pr && !offline ? liveStatusKey(makeGitHubItemKey(pr.host, pr.owner, pr.repo, "pr", pr.number), accountId) : "";
+  const status = useLiveCheckResult(itemKey, checks.data ?? undefined);
   const result = !pr ? "noPr" : offline ? "offline" : !head || checks.isError ? "unknown"
-    : checks.isFetching || !checks.isFetchedAfterMount || !checks.data ? "loading"
-    : checkResult(checks.data, pr.number, head);
+    : checks.isFetching || !checks.isFetchedAfterMount || !status ? "loading"
+    : checkResult(status, pr.number, head);
   return <div>
     <dt>CI {pr && <span>· {pr.owner}/{pr.repo} #{pr.number}</span>}</dt>
     <dd data-result={result} role="status">{t(`codeDelivery.ci.${result}`)}
-      {checks.data?.checksSyncedAt && ["passed", "failed", "pending"].includes(result) &&
-        <small> · {new Date(checks.data.checksSyncedAt).toLocaleTimeString()}</small>}
-      {result === "failed" && checks.data?.checks.filter(c => checkTone(c) === "failure").map((c, i) =>
+      {status?.checksSyncedAt && ["passed", "failed", "pending"].includes(result) &&
+        <small> · {new Date(status.checksSyncedAt).toLocaleTimeString()}</small>}
+      {result === "failed" && status?.checks.filter(c => checkTone(c) === "failure").map((c, i) =>
         <p key={i}>{c.name} · {c.conclusion}</p>)}
       {pr && onInspectPr && !offline && head && result !== "loading" && result !== "mismatch" &&
         <Button size="small" variant="ghost" busy={opening} onClick={() => void inspect()}>{t("codeCi.inspect")}</Button>}

@@ -114,6 +114,12 @@ describe("update IPC guard", () => {
     "browser_bridge_capture_screenshot",
     "browser_bridge_pick_element",
     "terminal_write",
+    "github_submit_review_action",
+    "code_review_pr_closeout",
+    "resolve_code_review_conflict",
+    "stage_code_review_hunks",
+    "save_code_copy",
+    "execute_code_verification",
   ])("protects an in-flight %s before restarting", async (command) => {
     vi.useFakeTimers();
     let finish!: () => void;

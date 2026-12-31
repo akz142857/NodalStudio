@@ -956,7 +956,9 @@ fn reuse_detached_worktree(
     }
 
     let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.safe();
+    // Even a safe libgit2 checkout overwrites ignored files by default. A
+    // new PR commit may have started tracking a previously local-only path.
+    checkout.safe().overwrite_ignored(false);
     wt_repo
         .checkout_tree(target_commit.as_object(), Some(&mut checkout))
         .map_err(|err| format!("worktree_checkout_failed::{err}"))?;
@@ -1499,11 +1501,18 @@ fn count_commits_outside_known_branches(
 }
 
 fn count_worktree_status(target_repo: &git2::Repository) -> Result<(usize, usize), String> {
+    worktree_status(target_repo, false)
+}
+
+fn worktree_status(
+    target_repo: &git2::Repository,
+    include_ignored: bool,
+) -> Result<(usize, usize), String> {
     let mut status_opts = StatusOptions::new();
     status_opts
         .include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false)
+        .include_ignored(include_ignored)
         .include_unmodified(false);
     let statuses = target_repo
         .statuses(Some(&mut status_opts))
@@ -1526,7 +1535,7 @@ fn count_worktree_status(target_repo: &git2::Repository) -> Result<(usize, usize
         let st = entry.status();
         if st.intersects(tracked_dirty_mask) {
             dirty_files += 1;
-        } else if st.contains(Status::WT_NEW) {
+        } else if st.intersects(Status::WT_NEW | Status::IGNORED) {
             untracked_files += 1;
         }
     }
@@ -1672,7 +1681,9 @@ pub(crate) fn inspect_worktree_safety_in_repo(
     }
 
     let is_primary = !target_repo.is_worktree() || canonical_target == primary_root;
-    let (dirty_files, untracked_files) = count_worktree_status(&target_repo)?;
+    // Removal also drops ignored content. Include it in the warning shown by
+    // both manual cleanup and the Agent worktree list before allowing force.
+    let (dirty_files, untracked_files) = worktree_status(&target_repo, !is_primary)?;
     let (branch, head_sha) = read_head_branch_and_sha(&target_repo);
     let unpushed_commits = count_unpushed_commits(&target_repo, &primary_repo, branch.as_deref());
     let safe_to_remove =
@@ -4535,6 +4546,44 @@ mod tests {
             detached: true,
             worktree_name: worktree_name.to_owned(),
         }
+    }
+
+    #[test]
+    fn cleanup_preserves_ignored_files_in_an_otherwise_clean_worktree() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("demo");
+        let (repo, head) = init_repo_with_commit(&root, &[(".gitignore", "local-only\n")], "base");
+        let checkout =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("review", head)).unwrap();
+        let path = Path::new(&checkout.path);
+        fs::write(path.join("local-only"), "keep").unwrap();
+        let status = inspect_worktree_safety_in_repo(&repo, path).unwrap();
+        assert!(!status.safe_to_remove);
+        assert_eq!(status.untracked_files, 1);
+        assert!(remove_managed_worktree_in_repo(&repo, path, false).is_err());
+        assert_eq!(fs::read_to_string(path.join("local-only")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn review_refresh_preserves_ignored_files_on_a_path_collision() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("demo");
+        let (repo, head) = init_repo_with_commit(&root, &[(".gitignore", "local-only\n")], "base");
+        let tip = commit_files(&repo, &root, &[("local-only", "new")], "track new path");
+        let checkout =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("review", head)).unwrap();
+        let path = Path::new(&checkout.path);
+        fs::write(path.join("local-only"), "keep").unwrap();
+        assert!(create_managed_worktree_in_repo(&repo, &detached_pr_input("review", tip)).is_err());
+        assert_eq!(fs::read_to_string(path.join("local-only")).unwrap(), "keep");
+        assert_eq!(
+            git2::Repository::open(path)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target(),
+            Some(head)
+        );
     }
 
     #[test]
