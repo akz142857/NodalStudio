@@ -229,6 +229,53 @@ describe("TerminalWorkspace", () => {
     expect(mocks.kill).not.toHaveBeenCalled();
   });
 
+  it("sends one stop per session on an explicit close, even after tiling", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New Terminal" }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "Tile Open Terminals into Grid" }));
+    fireEvent.click(within(screen.getByRole("tab")).getByRole("button", { name: /Close / }));
+    expect(mocks.kill.mock.calls.map(call => call[0]).sort()).toEqual(["session-1", "session-2"]);
+  });
+
+  it("does not steal input when a split directory lookup finishes after a tab switch", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    let resolve!: (path: string) => void;
+    mocks.getCwd.mockImplementationOnce(() => new Promise<string>(done => { resolve = done; }));
+    render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+    expect(mocks.getCwd).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+    const second = screen.getAllByRole("tab")[1];
+    await act(() => { resolve("/late"); return Promise.resolve(); });
+    expect(second).toHaveAttribute("aria-selected", "true");
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels pending broadcast when the group moves to a new grid", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: /Toggle Broadcast Sync/ }));
+    expect(screen.getByRole("button", { name: /Toggle Broadcast Sync/ })).toHaveAttribute("aria-pressed", "true");
+    let finish!: () => void;
+    mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    act(() => terminalInput[1]("a"));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(3));
+    fireEvent.click(screen.getByRole("button", { name: "Tile Open Terminals into Grid" }));
+    expect(screen.getByRole("button", { name: /Toggle Broadcast Sync/ })).toHaveAttribute("aria-pressed", "false");
+    await act(() => { finish(); return Promise.resolve(); });
+    act(() => terminalInput[1]("b"));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(2));
+    expect(mocks.write.mock.calls.map(([id]) => id)).toEqual(["session-2", "session-2"]);
+  });
+
   it.each([2, 4, 16])("tiles %i live terminals without killing, respawning or redirecting input", async (count) => {
     const { api, mocks } = createMockTerminalApi();
     const { container, unmount } = render(<Harness api={api} />);
@@ -1064,7 +1111,8 @@ describe("TerminalWorkspace", () => {
       if (!input.sshHostId) return launchLocal(input, onEvent);
       const sessionId = `ssh-home-${++sshSessions}`;
       listeners.set(sessionId, onEvent);
-      return Promise.resolve({ sessionId, sessionKind: "ssh", shellName: "HomeMini", initialCwd: "", sshChannelAvailable: true });
+      return Promise.resolve({ sessionId, sessionKind: "ssh", shellName: "HomeMini", initialCwd: "",
+        sshChannelAvailable: true, sshReconnectKey: "original-ssh-route" });
     });
     const onTunnelStatus = vi.fn<OpsPlatform["onTunnelStatus"]>().mockResolvedValue(() => {});
     const saveHost = vi.fn<OpsPlatform["saveHost"]>(({ profile }) => Promise.resolve(profile));
@@ -1340,7 +1388,7 @@ describe("TerminalWorkspace", () => {
   });
 
   it("filters with inline host groups and numbers only the visible sessions", async () => {
-    const { api, opsApi, mocks } = createSshFixture();
+    const { api, opsApi, mocks, listeners } = createSshFixture();
     const switchWorkspace = vi.fn();
     render(<ShortcutHarness api={api} opsApi={opsApi} switchWorkspace={switchWorkspace} />);
     await screen.findByRole("tab");
@@ -1352,6 +1400,8 @@ describe("TerminalWorkspace", () => {
     const local = groups.getByRole("button", { name: "Local" });
     const remote = groups.getByRole("button", { name: "SSH · HomeMini" });
     expect(groups.getAllByRole("button")).toHaveLength(2);
+    await waitFor(() => expect(listeners.has("ssh-home-1")).toBe(true));
+    act(() => listeners.get("ssh-home-1")?.({ kind: "connectionState", state: "active" }));
     const connected = within(await sidebar.findByRole("region", { name: "Connected" }));
     fireEvent.click(connected.getByRole("button", { name: "New SSH session for HomeMini" }));
     await screen.findByRole("tab", { name: "HomeMini 2" });
@@ -1382,6 +1432,21 @@ describe("TerminalWorkspace", () => {
     expect(mocks.kill).not.toHaveBeenCalled();
   });
 
+  it("keeps an unverified SSH login out of the connected host count", async () => {
+    const { emit } = await launchSshForReconnect(true);
+    const sidebar = within(screen.getByRole("complementary", { name: "SSH Hosts and Tunnels" }));
+    const host = sidebar.getByRole("button", { name: "New SSH session for HomeMini" }).closest(".ops-host-card");
+    expect(host).toHaveAttribute("data-state", "connecting");
+    act(() => emit({ kind: "connectionState", state: "unverified" }));
+    expect(sidebar.queryByRole("region", { name: "Connected" })).toBeNull();
+    expect(sidebar.getByRole("region", { name: "Open sessions" })).toBeVisible();
+    expect(host).toHaveAttribute("data-state", "connecting");
+    expect(host?.querySelector(".ops-host-status-dot")).toHaveAttribute("aria-label", "Login unconfirmed");
+    act(() => emit({ kind: "connectionState", state: "active" }));
+    expect(host).toHaveAttribute("data-state", "connected");
+    expect(sidebar.getByRole("region", { name: "Connected" })).toBeVisible();
+  });
+
   it("moves a host into Connected and manages independent SSH sessions from its card", async () => {
     const { api, mocks, opsApi, listeners } = createSshFixture();
     render(<Harness api={api} opsApi={opsApi} />);
@@ -1391,6 +1456,8 @@ describe("TerminalWorkspace", () => {
     expect(sidebar.queryByRole("region", { name: "Connected" })).toBeNull();
     fireEvent.click(newSession);
 
+    await waitFor(() => expect(listeners.has("ssh-home-1")).toBe(true));
+    act(() => listeners.get("ssh-home-1")?.({ kind: "connectionState", state: "active" }));
     const connected = within(await sidebar.findByRole("region", { name: "Connected" }));
     fireEvent.click(connected.getByRole("button", { name: "1 session" }));
     expect(connected.queryByRole("list", { name: "SSH sessions for HomeMini" })).toBeNull();
@@ -2657,6 +2724,7 @@ paths:
       expect(screen.getByText(/Opening a new SSH shell in 3s/)).toBeVisible();
       await act(() => vi.advanceTimersByTimeAsync(3_000));
       expect(listeners.has("ssh-home-2")).toBe(true);
+      expect(mocks.spawn.mock.calls.at(-1)?.[0].sshReconnectKey).toBe("original-ssh-route");
       await act(() => { finish(); oldInput("discard"); return Promise.resolve(); });
       expect(mocks.write).toHaveBeenCalledOnce();
       expect(mocks.write.mock.calls[0][0]).toBe("ssh-home-1");

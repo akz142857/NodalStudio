@@ -233,6 +233,47 @@ fn can_reuse_saved_secret(saved: &SshHostProfile, candidate: &SshHostProfile) ->
         && saved.private_key_path == candidate.private_key_path
 }
 
+/// An automatic shell retry may only reopen the originally confirmed route.
+/// Use the local catalog, including the resolved jump host, even if another
+/// window or a sync operation edited the profile after the UI last read it.
+pub(crate) fn shell_reconnect_key(
+    host: &SshHostProfile,
+    hosts: &[SshHostProfile],
+    expected: Option<&str>,
+) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+
+    let jump = host.proxy_jump_host_id.and_then(|id| {
+        hosts
+            .iter()
+            .find(|candidate| candidate.id == id)
+            .map(|item| (item.id, &item.host, item.port, &item.username))
+    });
+    let key = if host.auto_reconnect_shell && (host.proxy_jump_host_id.is_none() || jump.is_some())
+    {
+        let route = serde_json::to_vec(&(
+            host.id,
+            &host.host,
+            host.port,
+            &host.username,
+            host.auth,
+            &host.private_key_path,
+            &host.known_hosts_path,
+            &host.proxy_jump_raw,
+            jump,
+            host.remote_shell_integration,
+        ))
+        .map_err(|_| "Could not verify SSH reconnect settings.")?;
+        Some(hex::encode(Sha256::digest(route)))
+    } else {
+        None
+    };
+    if expected.is_some() && key.as_deref() != expected {
+        return Err("SSH settings changed. Review the host before reconnecting.".into());
+    }
+    Ok(key)
+}
+
 pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -798,6 +839,30 @@ mod tests {
             has_saved_secret: false,
             credential_needs_rebind: false,
         }
+    }
+
+    #[test]
+    fn shell_reconnect_uses_the_original_authorized_route() {
+        let mut host = sample_host();
+        host.auto_reconnect_shell = true;
+        let mut jump = sample_host();
+        host.proxy_jump_host_id = Some(jump.id);
+        let resolve = |profile: &SshHostProfile, via: &SshHostProfile, prior: Option<&str>| {
+            super::shell_reconnect_key(profile, std::slice::from_ref(via), prior)
+        };
+        let key = resolve(&host, &jump, None).unwrap().unwrap();
+        let expected = Some(key.as_str());
+        host.auto_reconnect = false;
+        assert!(resolve(&host, &jump, expected).is_ok());
+        jump.port += 1;
+        assert!(resolve(&host, &jump, expected).is_err());
+        assert!(super::shell_reconnect_key(&host, &[], expected).is_err());
+        jump.port -= 1;
+        host.port += 1;
+        assert!(resolve(&host, &jump, expected).is_err());
+        host.port -= 1;
+        host.auto_reconnect_shell = false;
+        assert!(resolve(&host, &jump, expected).is_err());
     }
 
     #[test]

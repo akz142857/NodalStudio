@@ -811,13 +811,13 @@ describe("OpsSidebarRegion", () => {
     });
   });
 
-  it("shows connected green status dot when an interactive SSH terminal session is running", async () => {
+  it("shows connected green status dot when an interactive SSH terminal confirms login", async () => {
     const { api } = createMockOpsApi();
     render(
       <Harness
         api={api}
         sshHostSessions={{
-          "host-test": [{ tabId: "tab-qa", paneId: "pane-qa", title: "QA shell", status: "running", active: true, inSplit: false }],
+          "host-test": [{ tabId: "tab-qa", paneId: "pane-qa", title: "QA shell", status: "running", connectionState: "active", active: true, inSplit: false }],
         }}
       />,
     );

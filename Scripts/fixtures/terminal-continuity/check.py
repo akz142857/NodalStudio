@@ -159,6 +159,12 @@ def check(browser, root, ssh, count, mode):
     sessions = {}
     errors = []
 
+    stops = []
+
+    def stop(sid):
+        stops.append(sid)
+        sessions[sid].close()
+
     def spawn(remote):
         sid = str(len(sessions) + 1)
         sessions[sid] = Session(root, remote, ssh, len(sessions) - int(mode == "ssh"))
@@ -181,7 +187,7 @@ def check(browser, root, ssh, count, mode):
     page.expose_function("startPty", spawn)
     page.expose_function("writePty", lambda sid, data: sessions[sid].write(data))
     page.expose_function("resizePty", lambda sid, cols, rows: sessions[sid].resize(cols, rows))
-    page.expose_function("endPty", lambda sid: sessions[sid].close())
+    page.expose_function("endPty", stop)
     history = page.locator(".terminal-command-history-label")
     boxes = page.locator(".terminal-split-pane-box:visible")
     tracked = []
@@ -233,6 +239,8 @@ def check(browser, root, ssh, count, mode):
         assert len(sessions) == count + int(mode == "ssh")
         page.locator(".terminal-tab-close").first.click()
         wait(lambda: all(sessions[sid].closed for sid, *_ in tracked), "all released")
+        page.wait_for_timeout(50)
+        assert sorted(stops) == sorted(sessions), (stops, list(sessions))
         for sid, _, pid, _ in tracked:
             assert sessions[sid].proc.poll() is not None
             try:

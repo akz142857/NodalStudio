@@ -10,8 +10,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use snapshot_store::LocalSnapshotStore;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::command_policy::{TerminalCommandRiskAssessment, classify_terminal_command};
 use crate::{AppState, ai_chat, remote_chat_endpoint, safe_store_error};
@@ -37,6 +38,8 @@ const NO_PROVIDER: &str = "[NODAL_AI_ERR:NO_AI_PROVIDER] Configure an OpenAI-com
 const POLICY_BLOCKED: &str = "[NODAL_AI_ERR:POLICY_BLOCKED] Remote AI is disabled by policy.";
 const PROVIDER_CHANGED: &str =
     "[NODAL_AI_ERR:PROVIDER_CHANGED] The request or AI configuration changed. Preview again.";
+const PREVIEW_EXPIRED: &str = "[NODAL_AI_ERR:PREVIEW_EXPIRED] Preview the request again.";
+const CANCELLED: &str = "[NODAL_AI_ERR:CANCELLED] Request cancelled.";
 
 static HTTP_CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -103,7 +106,7 @@ pub(crate) struct TerminalInlineAiPreview {
     origin: String,
     model: String,
     user_prompt: String,
-    review_key: String,
+    review_key: Uuid,
 }
 
 #[derive(Debug, Serialize)]
@@ -421,13 +424,91 @@ fn sanitized_user_prompt(input: &TerminalInlineAiInput) -> Result<String, String
 }
 
 struct PreparedRequest {
-    source_id: uuid::Uuid,
+    source_id: Uuid,
     settings: AiSettings,
     endpoint: reqwest::Url,
-    preview: TerminalInlineAiPreview,
+    user_prompt: String,
+    fingerprint: String,
 }
 
-// Resolve both steps locally. The native service retains no pending request.
+// Register before returning the preview so closing a pane can cancel even
+// before its generation IPC arrives. Never retain the request text or settings.
+struct PendingReview {
+    created: Instant,
+    fingerprint: Option<String>,
+    cancel: CancellationToken,
+}
+
+static REVIEWS: LazyLock<Mutex<HashMap<Uuid, PendingReview>>> = LazyLock::new(Mutex::default);
+const REVIEW_TTL: Duration = Duration::from_mins(10);
+
+impl PreparedRequest {
+    fn into_preview(self) -> Result<TerminalInlineAiPreview, String> {
+        let mut reviews = REVIEWS.lock().map_err(|_| PREVIEW_EXPIRED.to_owned())?;
+        reviews.retain(|_, review| {
+            review.fingerprint.is_none() || review.created.elapsed() < REVIEW_TTL
+        });
+        if reviews.len() >= 128 {
+            return Err("[NODAL_AI_ERR:BUSY] Too many open AI requests.".into());
+        }
+        let review_key = Uuid::new_v4();
+        reviews.insert(
+            review_key,
+            PendingReview {
+                created: Instant::now(),
+                fingerprint: Some(self.fingerprint),
+                cancel: CancellationToken::new(),
+            },
+        );
+        Ok(TerminalInlineAiPreview {
+            // Never include URL credentials, private paths or query parameters.
+            origin: self.endpoint.origin().ascii_serialization(),
+            model: self.settings.model,
+            user_prompt: self.user_prompt,
+            review_key,
+        })
+    }
+}
+
+struct ActiveReview {
+    key: Uuid,
+    fingerprint: String,
+    cancel: CancellationToken,
+}
+
+impl ActiveReview {
+    fn claim(key: Uuid) -> Result<Self, String> {
+        let mut reviews = REVIEWS.lock().map_err(|_| PREVIEW_EXPIRED.to_owned())?;
+        let entry = reviews.get_mut(&key).ok_or(PREVIEW_EXPIRED)?;
+        if entry.fingerprint.is_some() && entry.created.elapsed() >= REVIEW_TTL {
+            reviews.remove(&key);
+            return Err(PREVIEW_EXPIRED.into());
+        }
+        Ok(Self {
+            key,
+            fingerprint: entry.fingerprint.take().ok_or(PREVIEW_EXPIRED)?,
+            cancel: entry.cancel.clone(),
+        })
+    }
+}
+
+impl Drop for ActiveReview {
+    fn drop(&mut self) {
+        if let Ok(mut reviews) = REVIEWS.lock() {
+            reviews.remove(&self.key);
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn cancel_terminal_inline_ai(review_key: Uuid) {
+    if let Ok(mut reviews) = REVIEWS.lock()
+        && let Some(review) = reviews.remove(&review_key)
+    {
+        review.cancel.cancel();
+    }
+}
+
 async fn prepare_request(
     store: &LocalSnapshotStore,
     input: &TerminalInlineAiInput,
@@ -438,22 +519,16 @@ async fn prepare_request(
     let endpoint = remote_chat_endpoint(&settings.endpoint)?;
     let identity = serde_json::to_vec(&(source_id, &settings, &user_prompt))
         .map_err(|_| PROVIDER_CHANGED.to_owned())?;
-    let review_key = hex::encode(Sha256::digest(identity));
-    if expected.is_some_and(|key| key != review_key) {
+    let fingerprint = hex::encode(Sha256::digest(identity));
+    if expected.is_some_and(|key| key != fingerprint) {
         return Err(PROVIDER_CHANGED.to_owned());
     }
-    let preview = TerminalInlineAiPreview {
-        // Omit URL credentials, path and query parameters even for custom proxies.
-        origin: endpoint.origin().ascii_serialization(),
-        model: settings.model.clone(),
-        user_prompt,
-        review_key,
-    };
     Ok(PreparedRequest {
         source_id,
         settings,
         endpoint,
-        preview,
+        user_prompt,
+        fingerprint,
     })
 }
 
@@ -462,21 +537,37 @@ pub(crate) async fn preview_terminal_inline_ai(
     input: TerminalInlineAiInput,
     state: State<'_, AppState>,
 ) -> Result<TerminalInlineAiPreview, String> {
-    Ok(prepare_request(&state.store, &input, None).await?.preview)
+    prepare_request(&state.store, &input, None)
+        .await?
+        .into_preview()
 }
 
 #[tauri::command]
 pub(crate) async fn terminal_inline_ai_suggest(
     input: TerminalInlineAiInput,
-    review_key: String,
+    review_key: Uuid,
     state: State<'_, AppState>,
+) -> Result<TerminalInlineAiSuggestion, String> {
+    let review = ActiveReview::claim(review_key)?;
+    tokio::select! {
+        biased;
+        () = review.cancel.cancelled() => Err(CANCELLED.to_owned()),
+        result = generate(&input, &review, &state) => result,
+    }
+}
+
+async fn generate(
+    input: &TerminalInlineAiInput,
+    review: &ActiveReview,
+    state: &AppState,
 ) -> Result<TerminalInlineAiSuggestion, String> {
     let PreparedRequest {
         source_id,
         settings: ai_settings,
         endpoint,
-        preview,
-    } = prepare_request(&state.store, &input, Some(&review_key)).await?;
+        user_prompt,
+        ..
+    } = prepare_request(&state.store, input, Some(&review.fingerprint)).await?;
     let system = "You are a concise, safety-conscious shell command assistant inside Nodal Studio Terminal. \
 Reply ONLY with a compact JSON object: {\"command\":\"<single shell command>\",\"explanation\":\"<1 short sentence>\"}. \
 Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. Never invent secrets or credentials.";
@@ -484,7 +575,7 @@ Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. 
         &endpoint,
         &ai_settings.model,
         system,
-        &preview.user_prompt,
+        &user_prompt,
         Some(512),
     );
     let permits = AI_PERMITS / u32::from(ai_settings.max_concurrency.max(1));
@@ -493,12 +584,14 @@ Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. 
         .await
         .map_err(|_| "The AI request limiter is unavailable.".to_owned())?;
 
-    let cancellation = CancellationToken::new();
-    let api_key = ai_chat::load_credential(source_id, &cancellation).await?;
+    let api_key = ai_chat::load_credential(source_id, &review.cancel).await?;
     // A different profile can become first while waiting on the limiter or keychain.
     let (current_id, current_settings) = select_inline_provider(&state.store).await?;
     if current_id != source_id || current_settings != ai_settings {
         return Err(PROVIDER_CHANGED.to_owned());
+    }
+    if review.cancel.is_cancelled() {
+        return Err(CANCELLED.into());
     }
     let timeout = Duration::from_secs(u64::from(ai_settings.timeout_seconds.clamp(5, 60)));
     let response = HTTP_CLIENT
@@ -523,6 +616,10 @@ Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. 
         .await
         .map_err(|_| "Remote AI returned an invalid JSON response.".to_owned())?;
     let raw_text = ai_chat::response_text(&envelope)?;
+    let (current_id, current_settings) = select_inline_provider(&state.store).await?;
+    if current_id != source_id || current_settings != ai_settings {
+        return Err(PROVIDER_CHANGED.to_owned());
+    }
     let (command, explanation) = extract_command_response(&raw_text)
         .ok_or_else(|| "The AI response did not contain a valid shell command.".to_owned())?;
     let risk = classify_terminal_command(&command, input.is_remote, input.is_production);
@@ -619,7 +716,10 @@ mod tests {
             "recentError": "PASSWORD=fixture-password\nconnection failed"
         }))
         .unwrap();
-        let preview = prepare_request(&store, &input, None).await.unwrap().preview;
+        let prepared = prepare_request(&store, &input, None).await.unwrap();
+        let fingerprint = prepared.fingerprint.clone();
+        let preview = prepared.into_preview().unwrap();
+        cancel_terminal_inline_ai(preview.review_key);
         assert_eq!(preview.origin, "https://proxy.example:8443");
         assert_eq!(preview.model, "fixture");
         assert!(preview.user_prompt.contains("Selected line"));
@@ -634,9 +734,9 @@ mod tests {
         ] {
             assert!(!rendered.contains(omitted));
         }
-        let key = Some(preview.review_key.as_str());
+        let key = Some(fingerprint.as_str());
         let confirmed = prepare_request(&store, &input, key).await.unwrap();
-        assert_eq!(confirmed.preview.user_prompt, preview.user_prompt);
+        assert_eq!(confirmed.user_prompt, preview.user_prompt);
         let mut project = ProjectSettings::defaults_for("disabled");
         project.allow_remote_ai = false;
         store.save_project_settings(&project).await.unwrap();
@@ -677,6 +777,39 @@ mod tests {
             prepare_request(&store, &input, key).await.err().as_deref(),
             Some(OFFLINE)
         );
+    }
+
+    #[test]
+    fn identical_previews_have_independent_single_use_cancellation() {
+        let issue = || {
+            PreparedRequest {
+                source_id: Uuid::nil(),
+                settings: AiSettings::default(),
+                endpoint: remote_chat_endpoint("https://fixture.example/v1").unwrap(),
+                user_prompt: "List folders".into(),
+                fingerprint: "same-request".into(),
+            }
+            .into_preview()
+            .unwrap()
+            .review_key
+        };
+        let a = issue();
+        let b = issue();
+        let c = issue();
+        cancel_terminal_inline_ai(a);
+        assert!(ActiveReview::claim(a).is_err());
+        let pending = ActiveReview::claim(b).unwrap();
+        assert!(ActiveReview::claim(b).is_err());
+        let other = ActiveReview::claim(c).unwrap();
+        cancel_terminal_inline_ai(b);
+        assert!(pending.cancel.is_cancelled());
+        assert!(!other.cancel.is_cancelled());
+        drop(other);
+        assert!(!REVIEWS.lock().unwrap().contains_key(&c));
+        let expired = issue();
+        REVIEWS.lock().unwrap().get_mut(&expired).unwrap().created -= REVIEW_TTL;
+        assert!(ActiveReview::claim(expired).is_err());
+        assert!(!REVIEWS.lock().unwrap().contains_key(&expired));
     }
 
     #[test]

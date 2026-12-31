@@ -4,6 +4,8 @@ import type { CodeFileOpenRequest } from "../../platform/code-review";
 import {
   buildTiledSplitTree,
   collectPaneIds,
+  containsPane,
+  excludePanes,
   findAdjacentPane,
   removePaneFromTree,
   splitPaneInTree,
@@ -21,7 +23,7 @@ let idCounter = 0;
 
 function makeId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+    return `${prefix}_${crypto.randomUUID()}`;
   }
   idCounter += 1;
   return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}`;
@@ -137,7 +139,8 @@ export function createTerminalStore() {
 
     openMarkdownTab(fromTabId, paneId, document) {
       set((state) => {
-        if (state.activeTabId !== fromTabId || !state.panes[paneId]) return state;
+        const source = state.tabs.find(tab => tab.id === fromTabId);
+        if (state.activeTabId !== fromTabId || source?.kind !== "terminal" || !containsPane(source.root, paneId)) return state;
         const existing = state.tabs.find((tab) => tab.kind === "markdown"
           && tab.document.projectId === document.projectId && tab.document.path === document.path);
         const preview: TerminalTabModel = {
@@ -152,7 +155,7 @@ export function createTerminalStore() {
         };
         const tabs = state.tabs.map((tab) => {
           if (tab.id === preview.id) return preview;
-          return tab.id === fromTabId && tab.kind === "terminal" ? { ...tab, activePaneId: paneId } : tab;
+          return tab.id === fromTabId && tab.kind === "terminal" ? { ...tab, activePaneId: paneId, zoomedPaneId: tab.zoomedPaneId === paneId ? paneId : undefined } : tab;
         });
         if (!existing) tabs.push(preview);
         return { tabs, activeTabId: preview.id, searchPaneId: undefined };
@@ -161,7 +164,8 @@ export function createTerminalStore() {
 
     selectTab(tabId) {
       set((state) => {
-        if (!state.tabs.some((tab) => tab.id === tabId)) return state;
+        const target = state.tabs.find((tab) => tab.id === tabId);
+        if (!target || (state.activeTabId === tabId && !target.attention && !target.unreadOutput && !state.searchPaneId)) return state;
         return {
           tabs: state.tabs.map((tab) =>
             tab.id === tabId && (tab.attention || tab.unreadOutput)
@@ -226,7 +230,7 @@ export function createTerminalStore() {
       const tabIndex = state.tabs.findIndex((item) => item.id === tabId);
       if (tabIndex < 0) return [];
       const tab = state.tabs[tabIndex];
-      if (tab.kind !== "terminal") return [];
+      if (tab.kind !== "terminal" || !containsPane(tab.root, paneId)) return [];
       const pane = state.panes[paneId];
       const sessionIds = pane?.sessionId ? [pane.sessionId] : [];
       const removed = removePaneFromTree(tab.root, paneId);
@@ -256,7 +260,7 @@ export function createTerminalStore() {
         tab.activePaneId === paneId
           ? (removed.fallbackPaneId ?? collectPaneIds(removed.nextRoot)[0])
           : tab.activePaneId;
-      const nextZoomed = tab.zoomedPaneId === paneId ? undefined : tab.zoomedPaneId;
+      const nextZoomed = removed.nextRoot.kind === "pane" || tab.zoomedPaneId === paneId ? undefined : tab.zoomedPaneId;
 
       set({
         panes: nextPanes,
@@ -367,11 +371,10 @@ export function createTerminalStore() {
     },
 
     setTabAttention(tabId, attention) {
-      set((state) => ({
-        tabs: state.tabs.map((tab) =>
-          tab.id === tabId && Boolean(tab.attention) !== attention ? { ...tab, attention } : tab,
-        ),
-      }));
+      const { tabs } = get();
+      const target = tabs.find(tab => tab.id === tabId);
+      if (!target || Boolean(target.attention) === attention) return;
+      set({ tabs: tabs.map(tab => tab === target ? { ...tab, attention } : tab) });
     },
 
     setTabUnreadOutput(tabId, unreadOutput) {
@@ -414,13 +417,10 @@ export function createTerminalStore() {
     },
 
     setActivePane(tabId, paneId) {
-      set((state) => ({
-        tabs: state.tabs.map((tab) =>
-          tab.id === tabId && tab.kind === "terminal" && tab.activePaneId !== paneId
-            ? { ...tab, activePaneId: paneId }
-            : tab,
-        ),
-      }));
+      const { tabs } = get();
+      const tab = tabs.find(item => item.id === tabId);
+      if (tab?.kind !== "terminal" || tab.activePaneId === paneId || !containsPane(tab.root, paneId)) return;
+      set({ tabs: tabs.map(item => item === tab ? { ...tab, activePaneId: paneId, zoomedPaneId: undefined } : item) });
     },
 
     focusAdjacentPane(direction) {
@@ -438,17 +438,11 @@ export function createTerminalStore() {
     },
 
     toggleZoomPane(tabId, paneId) {
-      set((state) => ({
-        tabs: state.tabs.map((tab) => {
-          if (tab.id !== tabId || tab.kind !== "terminal") return tab;
-          if (collectPaneIds(tab.root).length <= 1) return { ...tab, zoomedPaneId: undefined };
-          return {
-            ...tab,
-            activePaneId: paneId,
-            zoomedPaneId: tab.zoomedPaneId === paneId ? undefined : paneId,
-          };
-        }),
-      }));
+      const { tabs } = get();
+      const tab = tabs.find(item => item.id === tabId);
+      if (tab?.kind !== "terminal" || tab.root.kind === "pane" || !containsPane(tab.root, paneId)) return;
+      const zoomedPaneId = tab.zoomedPaneId === paneId ? undefined : paneId;
+      set({ tabs: tabs.map(item => item === tab ? { ...tab, activePaneId: paneId, zoomedPaneId } : item) });
     },
 
     setSplitRatio(tabId, splitId, ratio) {
@@ -554,24 +548,23 @@ export function createTerminalStore() {
 
     tileOpenTerminals(tabIds, title) {
       const state = get();
+      const requested = tabIds && new Set(tabIds);
       const sourceTabs = state.tabs.filter((tab) => (
-        tab.kind === "terminal" && (!tabIds || tabIds.includes(tab.id))
+        tab.kind === "terminal" && (!requested || requested.has(tab.id))
       ));
-      const collectedPaneIds: string[] = [];
+      const collectedPaneIds = new Set<string>();
       for (const tab of sourceTabs) {
         if (tab.kind !== "terminal") continue;
         for (const paneId of collectPaneIds(tab.root)) {
-          if (state.panes[paneId] && !collectedPaneIds.includes(paneId)) {
-            collectedPaneIds.push(paneId);
-          }
+          if (state.panes[paneId]) collectedPaneIds.add(paneId);
         }
       }
-      if (collectedPaneIds.length < 2) return undefined;
+      if (collectedPaneIds.size < 2) return undefined;
       const previous = sourceTabs.find(tab => tab.id === state.activeTabId);
-      const tiledPaneIds = collectedPaneIds.slice(0, 16);
+      const tiledPaneIds = [...collectedPaneIds].slice(0, 16);
       // When the grid is capped, the user's current shell still owns input.
       if (previous?.kind === "terminal" && !tiledPaneIds.includes(previous.activePaneId)
-        && collectedPaneIds.includes(previous.activePaneId)) {
+        && collectedPaneIds.has(previous.activePaneId)) {
         tiledPaneIds[tiledPaneIds.length - 1] = previous.activePaneId;
       }
       const tiledSet = new Set(tiledPaneIds);
@@ -592,29 +585,30 @@ export function createTerminalStore() {
       };
 
       const remainingTabs: TerminalTabModel[] = [];
+      const replaced = new Set<string>();
       for (const tab of state.tabs) {
-        if (tab.kind !== "terminal") {
+        const nextRoot = tab.kind === "terminal" ? excludePanes(tab.root, tiledSet) : null;
+        if (tab.kind !== "terminal" || nextRoot === tab.root) {
           remainingTabs.push(tab);
           continue;
         }
-        const untouched = collectPaneIds(tab.root).filter((id) => !tiledSet.has(id));
-        if (untouched.length === 0) continue;
-        let nextRoot: typeof tab.root | null = tab.root;
-        for (const movedId of tiledPaneIds) {
-          if (nextRoot) nextRoot = removePaneFromTree(nextRoot, movedId).nextRoot;
+        if (tab.pinned) newTab.pinned = true;
+        if (!nextRoot) {
+          replaced.add(tab.id);
+          continue;
         }
-        if (nextRoot) {
-          remainingTabs.push({
-            ...tab,
-            root: nextRoot,
-            activePaneId: untouched.includes(tab.activePaneId) ? tab.activePaneId : untouched[0],
-            zoomedPaneId: tab.zoomedPaneId && untouched.includes(tab.zoomedPaneId) ? tab.zoomedPaneId : undefined,
-          });
-        }
+        remainingTabs.push({
+          ...tab,
+          root: nextRoot,
+          activePaneId: tiledSet.has(tab.activePaneId) ? collectPaneIds(nextRoot)[0] : tab.activePaneId,
+          zoomedPaneId: nextRoot.kind === "split" && tab.zoomedPaneId && !tiledSet.has(tab.zoomedPaneId)
+            ? tab.zoomedPaneId : undefined,
+        });
       }
-
+      const tabs = remainingTabs.map(tab => tab.kind === "markdown" && replaced.has(tab.returnTabId)
+        ? { ...tab, returnTabId: tiledTabId } : tab);
       set({
-        tabs: sortPinnedFirst([...remainingTabs, newTab]),
+        tabs: sortPinnedFirst([...tabs, newTab]),
         activeTabId: tiledTabId,
         renamingTabId: undefined,
         searchPaneId: undefined,

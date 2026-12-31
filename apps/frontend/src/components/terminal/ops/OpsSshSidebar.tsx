@@ -192,8 +192,21 @@ export function OpsSshSidebar({
     return sshHostSessions?.[host.id]?.some(({ status }) => status === "running" || status === "starting") ?? false;
   }
 
+  function hostState(id: string) {
+    const tunnel = runtimes[id]?.state;
+    if (tunnel === "error") return "error";
+    const sessions = sshHostSessions?.[id] ?? [];
+    if (tunnel === "connected" || sessions.some(session =>
+      session.status === "running" && session.connectionState === "active")) return "connected";
+    if (tunnel === "connecting" || tunnel === "reconnecting" || sessions.some(session =>
+      session.status === "starting" || session.status === "running")) return "connecting";
+    return "disconnected";
+  }
+
   const showConnectedSection = filter.kind !== "active";
   const connectedHosts = showConnectedSection ? visibleHosts.filter(isHostRunning) : [];
+  const allConnected = connectedHosts.every(host => hostState(host.id) === "connected");
+  const sectionLabel = t(allConnected ? "ops.connectedSection" : "ops.openSessionsSection");
   const connectedIds = new Set(connectedHosts.map((host) => host.id));
   const inactiveVisibleHosts = showConnectedSection
     ? visibleHosts.filter((host) => !connectedIds.has(host.id))
@@ -460,23 +473,15 @@ export function OpsSshSidebar({
         <ul id={listId} className="ops-host-session-list" aria-label={t("ops.sessions.forHost", { value0: host.name })}
           hidden={!expanded} onKeyDown={moveSessionFocus}>
           {sessions.map(({ tabId, paneId, title, status, connectionState, active, inSplit }) => {
-            const dotState = connectionState === "linkDown"
-              ? "error"
-              : connectionState === "connecting" || connectionState === "reconnecting"
-                ? "connecting"
-                : status === "running"
-                  ? "connected"
-                  : status === "starting"
-                    ? "connecting"
-                    : status;
-            const statusLabel = connectionState === "linkDown"
-              ? t("terminal.connectionState.linkDown")
-              : connectionState === "reconnecting"
-                ? t("terminal.connectionState.reconnecting")
-                : connectionState === "connecting"
-                  ? t("terminal.connectionState.connecting")
-                  : t(`ops.sessions.status.${status}`);
-            const isHealthyRunning = status === "running" && (!connectionState || connectionState === "active");
+            const isHealthyRunning = status === "running" && connectionState === "active";
+            const dotState = connectionState === "linkDown" ? "error"
+              : isHealthyRunning ? "connected"
+              : status === "running" || status === "starting" ? "connecting" : status;
+            const statusLabel = connectionState && connectionState !== "active"
+              ? t(`terminal.connectionState.${connectionState}`)
+              : status === "running" && !isHealthyRunning
+                ? t("terminal.connectionState.unverified")
+                : t(`ops.sessions.status.${status}`);
             return (
             <li key={paneId} className="ops-host-session" data-current={active || undefined}>
               <button type="button" className="ops-host-session-target" title={title} aria-label={title}
@@ -512,16 +517,7 @@ export function OpsSshSidebar({
     const failure = recovery ?? (credentialHint ? t("ops.keys.backgroundDenied") : runtime?.lastError);
     const tunnelState = runtime?.state ?? "disconnected";
     const sessions = sshHostSessions?.[host.id] ?? [];
-    const hasRunningSsh = sessions.some(({ status }) => status === "running");
-    const hasSpawningSsh = sessions.some(({ status }) => status === "starting");
-    const state =
-      tunnelState === "error"
-        ? "error"
-        : tunnelState === "connected" || hasRunningSsh
-          ? "connected"
-          : tunnelState === "connecting" || tunnelState === "reconnecting" || hasSpawningSsh
-            ? "connecting"
-            : "disconnected";
+    const state = hostState(host.id);
     const running = isTunnelActive(runtime);
     const activeRuleIds = running ? runtime?.activeRuleIds ?? [] : [];
     const connectedRuleIds = running ? runtime?.connectedRuleIds ?? (tunnelState === "connected" ? activeRuleIds : []) : [];
@@ -535,7 +531,8 @@ export function OpsSshSidebar({
     const expanded = expandedHostIds[host.id] ?? filter.kind === "active";
     const envColor = resolveHostColor(host, tags);
     const endpoint = `${host.username}@${host.host}${host.port !== 22 ? `:${host.port}` : ""}`;
-    const stateLabel = t(`ops.status.${state}`);
+    const stateLabel = state === "connecting" && sessions.some(session => session.connectionState === "unverified")
+      ? t("terminal.connectionState.unverified") : t(`ops.status.${state}`);
     const hostTags = host.tagIds
       .map((tagId) => tags.find((item) => item.id === tagId))
       .filter((item): item is OpsTag => Boolean(item));
@@ -911,11 +908,11 @@ export function OpsSshSidebar({
             {connectedHosts.length > 0 && (
               <section
                 className="ops-host-section ops-host-section-connected"
-                aria-label={t("ops.connectedSection")}
+                aria-label={sectionLabel}
               >
                 <h3>
-                  <span className="ops-section-live-dot" aria-hidden="true" />
-                  <span>{t("ops.connectedSection")}</span>
+                  {allConnected && <span className="ops-section-live-dot" aria-hidden="true" />}
+                  <span>{sectionLabel}</span>
                   <span className="ops-section-count">{connectedHosts.length}</span>
                 </h3>
                 <ul className="ops-host-list">{connectedHosts.map(renderHostCard)}</ul>

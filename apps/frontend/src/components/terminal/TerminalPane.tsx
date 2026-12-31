@@ -313,6 +313,7 @@ export function TerminalPane({
   const pasteReviewSeq = useRef(0);
   const [pasteReview, setPasteReview] = useState<{ id: number; text: string; image: boolean }>();
   const [inlineAiContext, setInlineAiContext] = useState<{
+    id: string;
     sessionId?: string;
     cwd?: string;
     readRecentError?: () => string | undefined;
@@ -326,7 +327,8 @@ export function TerminalPane({
   const privilegeFillPending = useRef<string | undefined>(undefined);
   const [privilegeFill, setPrivilegeFill] = useState<{ sessionId: string; kind: PrivilegeSecretKind; loading: boolean }>();
   const [previousSsh, setPreviousSsh] = useState<{ generation: number; output: string }>();
-  const [retrySsh, setRetrySsh] = useState<{ generation: number; target: string }>();
+  const [retrySsh, setRetrySsh] = useState<{ generation: number; target: string; key: string; deadline: number }>();
+  const autoRetryRef = useRef<{ generation: number; key: string }>(undefined);
   const unreadReportedRef = useRef(false);
   const privilegeEligibleRef = useRef(false);
   const pendingStartupCommandRef = useRef<string | undefined>(pane.pendingStartupCommand);
@@ -370,13 +372,18 @@ export function TerminalPane({
 
   // OSC 133 A only identifies a prompt. It says nothing about text typed since then.
   const promptEdited = useRef(false);
-  const markEdit = useCallback(() => {
+  const updatePrompt = useCallback((edited: boolean) => {
     inputVersion.current++;
-    promptEdited.current = true;
-    linePasteCancelRef.current?.(true);
+    promptEdited.current = edited;
+    // An integrated shell can finish a line and print a new prompt before
+    // the next scheduled write. Only user edits interrupt the reviewed batch.
+    if (edited) linePasteCancelRef.current?.(true);
     setPrivilegePromptKind((prev) => (prev ? null : prev));
     setPrivilegeFill((prev) => (prev && !prev.loading ? undefined : prev));
   }, []);
+  const markEdit = useCallback(() => updatePrompt(true), [updatePrompt]);
+  const hasPendingInput = useCallback(() => promptEdited.current
+    || pasteQueue.current.pending > 0 || Boolean(linePasteCancelRef.current), []);
 
   const startLineByLinePaste = useCallback((term: Terminal, rawText: string) => {
     linePasteCancelRef.current?.(false);
@@ -456,7 +463,7 @@ export function TerminalPane({
     term.paste(separator + paths.join(" "));
     lastImageVersion.current = inputVersion.current;
   }, [isolateDraft, markEdit]);
-  const pasteFromClipboard = useCallback((nativeSnapshot?: TerminalClipboardSnapshot) => {
+  const pasteFromClipboard = useCallback((nativeSnapshot?: TerminalClipboardSnapshot, source: "clipboard" | "inlineAi" = "clipboard") => {
     const term = terminalRef.current;
     const sessionId = sessionIdRef.current;
     const writer = inputWriterRef.current;
@@ -514,7 +521,8 @@ export function TerminalPane({
           setImageNotice({ kind: "retryText" });
           return;
         }
-        if (reviewed) isolateDraft();
+        // An AI suggestion belongs to its original pane, including the next Return.
+        if (reviewed || source === "inlineAi") isolateDraft();
         lastImageVersion.current = -1;
         promptEdited.current = true;
         if (choice.mode === "lineByLine") {
@@ -590,7 +598,8 @@ export function TerminalPane({
 
   const [searchQuery, setSearchQuery] = useState("");
   const [inputPaused, setInputPaused] = useState<false | "failed" | "overflow">(false);
-  const writable = !inputPaused && pane.status === "running" && (!remote || !pane.connectionState || pane.connectionState === "active");
+  const writable = !inputPaused && pane.status === "running"
+    && (!remote || !pane.connectionState || ["active", "connecting", "unverified"].includes(pane.connectionState));
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const [matchStatus, setMatchStatus] = useState<{ index: number; count: number } | null>(null);
@@ -683,6 +692,7 @@ export function TerminalPane({
     const failed = history?.latestFailedCommand();
     const sessionId = sessionIdRef.current;
     setInlineAiContext({
+      id: crypto.randomUUID(),
       sessionId,
       cwd: pane.cwd,
       selection,
@@ -953,11 +963,7 @@ export function TerminalPane({
       },
     });
     disposables.push(term.parser.registerOscHandler(133, (payload) => {
-      if (payload.split(";", 1)[0] === "A") {
-        markEdit();
-        promptEdited.current = false;
-      }
-      history.accept(payload);
+      if (history.accept(payload) === "primaryPrompt") updatePrompt(false);
       return true;
     }));
     disposables.push(term.parser.registerEscHandler({ final: "c" }, () => {
@@ -1383,20 +1389,19 @@ export function TerminalPane({
         && (!execute || (term.buffer.active.type === "normal" && !history.isCommandRunning() && !promptEdited.current))),
       isInputPaused: () => inputWriter.paused,
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
-      isAtShellPrompt: () => term.buffer.active.type === "normal" && !promptEdited.current
-        && history.isAtPrompt() && !pasteQueue.current.pending,
+      isAtShellPrompt: () => term.buffer.active.type === "normal" && history.isAtPrompt() && !hasPendingInput(),
       isAtPrivilegePrompt: () => {
         const activeBuf = term.buffer.active;
         if (activeBuf.type === "alternate") return false;
         const cursorLine = activeBuf.getLine(activeBuf.baseY + activeBuf.cursorY)?.translateToString(true);
         return looksLikePrivilegePrompt(cursorLine);
       },
-      hasPendingInput: () => promptEdited.current || pasteQueue.current.pending > 0,
+      hasPendingInput,
       inputRevision: () => inputVersion.current,
       isCommandRunning: () => Boolean(commandHistoryRef.current?.isCommandRunning()),
       pasteCommand: (command: string) => {
         if (inputWriter.paused || term.buffer.active.type === "alternate" || history.isCommandRunning()
-          || promptEdited.current || pasteQueue.current.pending || !sessionIdRef.current) return false;
+          || hasPendingInput() || !sessionIdRef.current) return false;
         const clean = stripTerminalControlChars(command).trim();
         if (!clean) return true;
         if (clean.includes("\n") && !term.modes.bracketedPasteMode) {
@@ -1458,11 +1463,15 @@ export function TerminalPane({
     let sshActivated = false;
     const originalTarget = reconnectTarget();
     let hasControlChannel = false;
+    let sshReconnectKey: string | undefined;
+    let offlineAtDrop = false;
+    let streamEnded = false;
     let established = false;
     let onlineAtActivation = false;
     let disconnectReason: TerminalDisconnectReason | undefined;
     let backendReportedConnectionState = false;
     const handleStreamEvent = (event: TerminalStreamEvent) => {
+      if (streamEnded) return;
       if (event.kind === "data") {
         const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
         // O(1) unread reporting: fire at most once per background period instead of per PTY packet.
@@ -1470,11 +1479,12 @@ export function TerminalPane({
           unreadReportedRef.current = true;
           onPaneActivityRef.current?.(paneIdRef.current);
         }
-        // Only infer "active" from raw bytes when the transport did not emit authoritative ConnectionState events.
+        // Raw bytes can be an authentication challenge. Keep input available
+        // without claiming a verified login or granting auto-reconnect.
         if (pane.sshHostId && !sshActivated && !backendReportedConnectionState && bytes.length > 0) {
           sshActivated = true;
           onUpdatePaneRef.current(paneIdRef.current, {
-            connectionState: "active",
+            connectionState: "unverified",
             disconnectReason: undefined,
           });
         }
@@ -1497,12 +1507,14 @@ export function TerminalPane({
           established = hasControlChannel;
           onlineAtActivation = navigator.onLine;
         }
-        disconnectReason = event.reason;
+        disconnectReason = event.state === "linkDown" ? event.reason : undefined;
+        offlineAtDrop = event.state === "linkDown" && !navigator.onLine;
         onUpdatePaneRef.current(paneIdRef.current, {
           connectionState: event.state,
           disconnectReason: event.reason,
         });
       } else if (event.kind === "exit") {
+        streamEnded = true;
         acks.dispose();
         linePasteCancelRef.current?.(false);
         setPrivilegePromptKind(null);
@@ -1524,8 +1536,9 @@ export function TerminalPane({
           paneIdRef.current, event.exitCode ?? null, event.signal ?? undefined, Date.now() - spawnedAt,
         );
         if (pane.sshHostId) {
+          const deadline = Date.now() + 30_000;
           const dropped = confirmedSshNetworkLoss(
-            established, disconnectReason, event.exitCode, event.signal, onlineAtActivation && !navigator.onLine,
+            established, disconnectReason, event.exitCode, event.signal, onlineAtActivation && (offlineAtDrop || !navigator.onLine),
           );
           // Drain the final queued xterm writes before exposing the reconnect action.
           // Keep only one rendered tail in memory. A failed login must not erase it.
@@ -1533,9 +1546,9 @@ export function TerminalPane({
             if (cancelled) return;
             const generation = pane.restartNonce;
             const output = recentTerminalOutput(term).slice(-32_768).replace(/^[\uDC00-\uDFFF]/u, "");
-            setPreviousSsh((old) => old && hasControlChannel && !established ? old : { generation, output });
-            if (dropped && originalTarget && originalTarget === reconnectTarget()) {
-              setRetrySsh({ generation, target: originalTarget });
+            setPreviousSsh((old) => old && (!output || (hasControlChannel && !established)) ? old : { generation, output });
+            if (dropped && originalTarget && originalTarget === reconnectTarget() && sshReconnectKey && Date.now() < deadline) {
+              setRetrySsh({ generation, target: originalTarget, key: sshReconnectKey, deadline });
             }
             notifyExit();
           });
@@ -1554,6 +1567,7 @@ export function TerminalPane({
           relativePath: pane.sshHostId ? undefined : pane.requestedRelativePath,
           shell: pane.sshHostId ? undefined : requestedShell,
           sshHostId: pane.sshHostId,
+          sshReconnectKey: autoRetryRef.current?.generation === pane.restartNonce ? autoRetryRef.current.key : undefined,
           cols: initialCols,
           rows: initialRows,
           useUserShellConfig: pane.sshHostId ? undefined : Boolean(initialSettings.useUserShellConfig),
@@ -1577,6 +1591,7 @@ export function TerminalPane({
         spawned = true;
         sessionKindRef.current = result.sessionKind;
         hasControlChannel = result.sessionKind === "ssh" && result.sshChannelAvailable === true;
+        sshReconnectKey = result.sshReconnectKey;
         screenshotUploadRef.current = result.sessionKind === "ssh" && result.sshChannelAvailable === true;
         lastSentSizeRef.current = {
           sessionId: result.sessionId,
@@ -1680,7 +1695,7 @@ export function TerminalPane({
   }, [api, clearTerminal, copyProgramSelection, copyText, currentProgramCopy, eventT, finishPasteReview, isDisconnectedPlaceholder, notifyClipboard, offerProgramCopy,
     onNotify, pane.paneId, pane.restartNonce,
     pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer,
-    isolateDraft, markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
+    hasPendingInput, isolateDraft, markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode, updatePrompt]);
 
   useEffect(() => {
     terminalRef.current?.textarea?.setAttribute("aria-label", t("terminal.identity.input", { value0: targetLabel }));
@@ -2433,9 +2448,9 @@ export function TerminalPane({
           {pane.cwd && <bdi className="terminal-pane-path" title={pane.cwd}>{pane.cwd}</bdi>}
           {isProduction && <span className="terminal-pane-production">{t("terminal.identity.production")}</span>}
           {remote && (
-            <span className="terminal-pane-conn-badge" data-state={writable ? "active" : pane.connectionState}>
+            <span className="terminal-pane-conn-badge" data-state={pane.connectionState}>
               {pane.status === "running"
-                ? t(`terminal.connectionState.${pane.connectionState ?? "active"}`)
+                ? t(`terminal.connectionState.${pane.connectionState ?? "unverified"}`)
                 : t(`terminal.detailsStatus.${pane.status}`)}
             </span>
           )}
@@ -2796,6 +2811,7 @@ export function TerminalPane({
 
       {inlineAiContext && visible && isActive && inlineAiContext.sessionId === pane.sessionId && inlineAiContext.cwd === pane.cwd && (
         <TerminalInlineAiOverlay
+          key={inlineAiContext.id}
           shell={pane.shellName}
           cwd={inlineAiContext.cwd}
           isRemote={remote}
@@ -2806,6 +2822,7 @@ export function TerminalPane({
           selection={inlineAiContext.selection}
           selectionCwd={inlineAiContext.selectionCommand?.cwd}
           onPreview={api.previewInlineAiCommand}
+          onCancel={api.cancelInlineAiCommand}
           onSuggest={api.suggestInlineAiCommand}
           onOpenSettings={onOpenAiSettings}
           onInsertCommand={(command, execute) => {
@@ -2814,13 +2831,13 @@ export function TerminalPane({
             if (!term || !writer || writer.paused || pane.status !== "running" || !activeRef.current
               || !sessionIdRef.current || sessionIdRef.current !== inlineAiContext.sessionId) return false;
             if (execute && (!writer.idle || term.buffer.active.type !== "normal"
-              || !commandHistoryRef.current?.isAtPrompt() || promptEdited.current || pasteQueue.current.pending)) return false;
+              || !commandHistoryRef.current?.isAtPrompt() || hasPendingInput())) return false;
             if (!execute && pasteQueue.current.pending >= 8) return false;
             markEdit();
             if (execute) {
               writer.write(`${command}\r`);
             } else {
-              pasteFromClipboard({ text: command });
+              pasteFromClipboard({ text: command }, "inlineAi");
             }
             return true;
           }}
@@ -2971,7 +2988,9 @@ export function TerminalPane({
           <span>
             {retrySsh && pane.status === "exited" && pane.connectionState === "linkDown"
               ? <SshReconnectCountdown
+                  deadline={retrySsh.deadline}
                   onRetry={() => {
+                    autoRetryRef.current = { generation: retrySsh.generation + 1, key: retrySsh.key };
                     setRetrySsh(undefined);
                     onRestartPane(pane.paneId);
                   }}

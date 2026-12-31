@@ -332,6 +332,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     discoverRemotePorts: (sessionId) => invoke("terminal_discover_remote_ports", { sessionId }),
     measureSshRtt: (sessionId) => invoke("terminal_measure_ssh_rtt", { sessionId }),
     previewInlineAiCommand: (input) => invoke("preview_terminal_inline_ai", { input }),
+    cancelInlineAiCommand: (reviewKey) => invoke("cancel_terminal_inline_ai", { reviewKey }),
     suggestInlineAiCommand: (input, reviewKey) => invoke("terminal_inline_ai_suggest", { input, reviewKey }),
     remoteTransfers: /Mac|Linux/i.test(navigator.platform) ? {
       listenForDrop: (callback) => listen<TerminalRemoteDrop>("terminal-remote-drop", (event) => callback(event.payload),

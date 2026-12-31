@@ -1,4 +1,4 @@
-import { collectPaneIds } from "./terminal-tree";
+import { collectPaneIds, excludePanes } from "./terminal-tree";
 import {
   TERMINAL_TAB_COLORS,
   type SplitNode,
@@ -65,7 +65,7 @@ function sanitizeSplitNode(
   claimedSplitIds: Set<string>,
   depth = 0,
 ): SplitNode | undefined {
-  if (!node || typeof node !== "object" || depth > 16) return undefined;
+  if (!node || typeof node !== "object" || depth >= MAX_PERSISTED_PANES) return undefined;
   const candidate = node as Record<string, unknown>;
   if (candidate.kind === "pane") {
     if (
@@ -85,12 +85,12 @@ function sanitizeSplitNode(
     if (!direction || !isNonEmptyString(candidate.splitId) || claimedSplitIds.has(candidate.splitId)) {
       return undefined;
     }
+    claimedSplitIds.add(candidate.splitId);
     const first = sanitizeSplitNode(candidate.first, validPaneIds, claimedPaneIds, claimedSplitIds, depth + 1);
     const second = sanitizeSplitNode(candidate.second, validPaneIds, claimedPaneIds, claimedSplitIds, depth + 1);
     if (!first && !second) return undefined;
     if (!first) return second;
     if (!second) return first;
-    claimedSplitIds.add(candidate.splitId);
     const rawRatio = typeof candidate.ratio === "number" && Number.isFinite(candidate.ratio)
       ? candidate.ratio
       : 0.5;
@@ -116,30 +116,26 @@ export function serializeTerminalWorkspaceLayout(state: {
   activeTabId?: string;
   panes: Record<string, TerminalPaneModel>;
 }): PersistedTerminalWorkspaceV1 | null {
-  const sessionTabs = state.tabs
-    .filter((tab): tab is TerminalSessionTab => tab.kind === "terminal")
-    .slice(0, MAX_PERSISTED_TABS);
+  const all = state.tabs.filter((tab): tab is TerminalSessionTab => tab.kind === "terminal");
+  if (!all.length) return null;
+  const sessionTabs = all.slice(0, MAX_PERSISTED_TABS);
+  const active = all.find(tab => tab.id === state.activeTabId);
+  if (active && !sessionTabs.includes(active)) sessionTabs[sessionTabs.length - 1] = active;
 
-  if (sessionTabs.length === 0) return null;
-
+  // Reserve the keyboard target even if either cap is reached. Prune the live
+  // tree before bounding hydration depth, since it may legally exceed 64 leaves.
+  const retained = new Set<string>();
+  if (active && state.panes[active.activePaneId]) retained.add(active.activePaneId);
   const panes: Record<string, PersistedPaneIntent> = {};
   const tabs: PersistedTabIntent[] = [];
-  const claimedPaneIds = new Set<string>();
-  const claimedSplitIds = new Set<string>();
-  let paneCount = 0;
-
   for (const tab of sessionTabs) {
-    const tabPaneIds = collectPaneIds(tab.root);
-    const validForTab = new Set<string>();
-    for (const paneId of tabPaneIds) {
-      if (paneCount >= MAX_PERSISTED_PANES) break;
-      if (claimedPaneIds.has(paneId)) continue;
-      const pane = state.panes[paneId];
-      if (!pane) continue;
-      validForTab.add(paneId);
-      paneCount += 1;
+    const omitted = new Set<string>();
+    for (const paneId of collectPaneIds(tab.root)) {
+      if (retained.has(paneId)) continue;
+      if (retained.size < MAX_PERSISTED_PANES && state.panes[paneId]) retained.add(paneId);
+      else omitted.add(paneId);
     }
-    const sanitizedRoot = sanitizeSplitNode(tab.root, validForTab, claimedPaneIds, claimedSplitIds);
+    const sanitizedRoot = omitted.size ? excludePanes(tab.root, omitted) : tab.root;
     if (!sanitizedRoot) continue;
     const livePaneIds = collectPaneIds(sanitizedRoot);
     for (const paneId of livePaneIds) {
@@ -158,7 +154,7 @@ export function serializeTerminalWorkspaceLayout(state: {
       };
     }
     const activePaneId = livePaneIds.includes(tab.activePaneId) ? tab.activePaneId : livePaneIds[0];
-    const zoomedPaneId = tab.zoomedPaneId && livePaneIds.includes(tab.zoomedPaneId) ? tab.zoomedPaneId : undefined;
+    const zoomedPaneId = sanitizedRoot.kind === "split" && tab.zoomedPaneId === activePaneId ? activePaneId : undefined;
     tabs.push({
       id: tab.id,
       customTitle: tab.customTitle,
@@ -193,7 +189,10 @@ export function hydrateTerminalWorkspaceLayout(raw: unknown): HydratedTerminalWo
     if (validPaneMap.size >= MAX_PERSISTED_PANES) break;
     if (!isNonEmptyString(paneId) || !entry || typeof entry !== "object") continue;
     const item = entry as Partial<PersistedPaneIntent>;
-    const kind = item.kind === "ssh" && isNonEmptyString(item.sshHostId) ? "ssh" : "local";
+    const kind = item.kind;
+    if (kind !== "local" && kind !== "ssh") continue;
+    if (kind === "ssh" && (!isNonEmptyString(item.sshHostId) || !item.sshHostId.trim())) continue;
+    if (kind === "local" && item.sshHostId !== undefined) continue;
     validPaneMap.set(paneId, {
       paneId,
       kind,
@@ -206,7 +205,7 @@ export function hydrateTerminalWorkspaceLayout(raw: unknown): HydratedTerminalWo
       sshHostName: kind === "ssh" && isNonEmptyString(item.sshHostName) ? item.sshHostName : undefined,
       shellName: isNonEmptyString(item.shellName)
         ? item.shellName
-        : (kind === "ssh" ? (item.sshHostName ?? "SSH") : "shell"),
+        : (kind === "ssh" ? (isNonEmptyString(item.sshHostName) ? item.sshHostName : "SSH") : "shell"),
     });
   }
 
@@ -232,7 +231,7 @@ export function hydrateTerminalWorkspaceLayout(raw: unknown): HydratedTerminalWo
     const activePaneId = isNonEmptyString(tabItem.activePaneId) && tabPaneIds.includes(tabItem.activePaneId)
       ? tabItem.activePaneId
       : tabPaneIds[0];
-    const zoomedPaneId = isNonEmptyString(tabItem.zoomedPaneId) && tabPaneIds.includes(tabItem.zoomedPaneId)
+    const zoomedPaneId = root.kind === "split" && tabItem.zoomedPaneId === activePaneId
       ? tabItem.zoomedPaneId
       : undefined;
 

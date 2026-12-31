@@ -3050,6 +3050,7 @@ pub fn run() {
                 terminal::session_forwards::terminal_session_forwards,
                 terminal::session_forwards::terminal_session_forward_command,
                 terminal::inline_ai::preview_terminal_inline_ai,
+                terminal::inline_ai::cancel_terminal_inline_ai,
                 terminal::inline_ai::terminal_inline_ai_suggest,
                 terminal::ssh_pool::terminal_measure_ssh_rtt,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]

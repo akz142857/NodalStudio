@@ -457,47 +457,27 @@ describe("LeadFollowUpPanel", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Advisory only" }));
-    await waitFor(() => {
-      expect(mocks.setAgentLeadFollowUpControl).toHaveBeenCalledWith(
-        "/workspace/demo",
-        "repo-1",
-        { mode: "advisory_only" },
-      );
-    });
+    // A mock call records the start of the request. The next action is still
+    // disabled until the component has rendered the result of that request.
+    async function clickWhenReady(name: string) {
+      const button = screen.getByRole("button", { name });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+    }
 
-    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
-    await waitFor(() => {
-      expect(mocks.setAgentLeadFollowUpControl).toHaveBeenCalledWith(
-        "/workspace/demo",
-        "repo-1",
-        { paused: true, pausedReason: "user_paused" },
-      );
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
-    await waitFor(() => {
-      expect(mocks.acknowledgeLeadFollowUpAlert).toHaveBeenCalledWith(
-        "/workspace/demo",
-        "repo-1",
-        "asm-1",
-      );
-    });
-
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Authorize extra budget (+2 rework, +4 starts, +2 assessments)",
-      }),
+    await clickWhenReady("Advisory only");
+    expect(mocks.setAgentLeadFollowUpControl).toHaveBeenCalledWith(
+      "/workspace/demo", "repo-1", { mode: "advisory_only" },
     );
-    await waitFor(() => {
-      expect(mocks.authorizeRequirementExtraBudget).toHaveBeenCalledWith(
-        "/workspace/demo",
-        "repo-1",
-        "req-topic-1",
-        2,
-      );
-    });
-    expect(onChanged).toHaveBeenCalledTimes(4);
+    await clickWhenReady("Pause");
+    expect(mocks.setAgentLeadFollowUpControl).toHaveBeenCalledWith(
+      "/workspace/demo", "repo-1", { paused: true, pausedReason: "user_paused" },
+    );
+    await clickWhenReady("Acknowledge");
+    expect(mocks.acknowledgeLeadFollowUpAlert).toHaveBeenCalledWith("/workspace/demo", "repo-1", "asm-1");
+    await clickWhenReady("Authorize extra budget (+2 rework, +4 starts, +2 assessments)");
+    expect(mocks.authorizeRequirementExtraBudget).toHaveBeenCalledWith("/workspace/demo", "repo-1", "req-topic-1", 2);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(4));
   });
 
   it("formats duration, ledgers, exhaustion checks, and localizes trigger/permission helpers cleanly", () => {

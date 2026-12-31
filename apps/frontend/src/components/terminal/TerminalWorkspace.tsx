@@ -1,7 +1,7 @@
 import { restoreMenuFocus } from "../popup-layout";
 import { commandDestination, type PendingCommand } from "./command-delivery";
 import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type Ref } from "react";
+import { memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
@@ -78,7 +78,7 @@ import {
 import { hasActiveTerminalComposition } from "./terminal-input";
 import { terminalPresetTheme } from "./terminal-theme";
 import type { SidebarMode } from "./terminal-sidebar";
-import { collectPaneIds, computeSplitLayout, containsPane, formatSshSessionTitle, formatTabTitle } from "./terminal-tree";
+import { collectPaneIds, getSplitLayout, containsPane, formatSshSessionTitle, formatTabTitle } from "./terminal-tree";
 import type {
   FocusDirection,
   SplitSide,
@@ -129,6 +129,26 @@ const TERMINAL_DETAILS_MAX_WIDTH = 480;
 function remoteFileSession(pane?: TerminalPaneModel) {
   return pane?.sessionKind === "ssh" && pane.status === "running" && pane.sshChannelAvailable ? pane.sessionId : undefined;
 }
+
+interface WorkspacePaneProps {
+  pane: TerminalPaneModel;
+  tabId: string;
+  visible: boolean;
+  isActive: boolean;
+  isSplit: boolean;
+  isZoomed: boolean;
+  searchOpen: boolean;
+  onHistoryChange?: (paneId: string) => void;
+  transferring: boolean;
+}
+
+// Pass the owning tab ID explicitly. A move must replace the pane's callbacks,
+// but focus changes only need to render the old and new keyboard targets.
+const WorkspacePane = memo(function WorkspacePane({
+  render, ...props
+}: WorkspacePaneProps & { render: (props: WorkspacePaneProps) => ReactNode }) {
+  return render(props);
+});
 
 export function TerminalWorkspace({
   api,
@@ -232,12 +252,25 @@ export function TerminalWorkspace({
   const [tabScope, setTabScope] = useState<string>("all");
   const [syncGroupsStore] = useState(createTerminalSyncGroupsStore);
   const syncGroups = useTerminalSyncGroupsStore(syncGroupsStore, (state) => state.groups);
+  // Invalidate pending writes synchronously on close, exit or restart, including
+  // bulk close and restore. A denied close leaves membership untouched.
+  useLayoutEffect(() => store.subscribe((next, prev) => {
+    if (next.panes === prev.panes) return;
+    const sync = syncGroupsStore.getState();
+    for (const group of sync.groups) {
+      for (const id of group.memberPaneIds) {
+        const pane = next.panes[id];
+        if (!pane) sync.removePane(id);
+        else if (pane.sessionId !== prev.panes[id]?.sessionId) sync.isolateOnReconnect(id);
+      }
+    }
+  }), [store, syncGroupsStore]);
   const [opsStore] = useState(createOpsStore);
   const hosts = useOpsStore(opsStore, (state) => state.hosts);
   const loaded = useOpsStore(opsStore, state => state.loaded);
   const hostsWidth = useOpsStore(opsStore, state => state.sidebarWidth);
   const grid = useMemo(() => activeTab?.kind === "terminal" && !activeTab.zoomedPaneId
-    ? computeSplitLayout(activeTab.root).panes
+    ? getSplitLayout(activeTab.root).panes
     : activeTab?.kind === "terminal" ? [{ paneId: activeTab.activePaneId, width: 1 }] : [], [activeTab]);
   // Work from the entire workspace, not the shrinking center column. Otherwise
   // collapsing either panel can trigger an endless collapse/expand loop.
@@ -627,15 +660,6 @@ export function TerminalWorkspace({
     return () => { active = false; };
   }, [api, detailsSessionId, localDetailsPaneId, store]);
 
-  const killSessions = useCallback(
-    (sessionIds: string[]) => {
-      for (const sessionId of sessionIds) {
-        void api.kill(sessionId).catch(() => {});
-      }
-    },
-    [api],
-  );
-
   const handleCreateTab = useCallback(
     (shell?: string) => {
       store.getState().createTab({ shell });
@@ -688,7 +712,13 @@ export function TerminalWorkspace({
           // fallback to tracked CWD
         }
       }
-      store.getState().splitPane(tabId, targetPaneId, side, {
+      const current = store.getState();
+      const tab = current.tabs.find(item => item.id === tabId);
+      const pane = current.panes[targetPaneId];
+      if (!pane || current.activeTabId !== state.activeTabId || tab?.kind !== "terminal"
+        || tab.activePaneId !== targetPaneId || pane.sessionId !== sourcePane?.sessionId
+        || pane.restartNonce !== sourcePane?.restartNonce) return;
+      current.splitPane(tabId, targetPaneId, side, {
         cwd: liveCwd ?? sourcePane?.requestedCwd,
         shell: sourcePane?.requestedShell,
       });
@@ -706,10 +736,9 @@ export function TerminalWorkspace({
         showToast(t("terminal.pinnedCloseGuard"));
         return;
       }
-      const toKill = store.getState().closePane(tabId, paneId);
-      killSessions(toKill);
+      store.getState().closePane(tabId, paneId);
     },
-    [killSessions, showToast, store, t],
+    [showToast, store, t],
   );
 
   const [pinnedCloseConfirm, setPinnedCloseConfirm] = useState<{ tabId: string; hint: string } | null>(null);
@@ -732,10 +761,9 @@ export function TerminalWorkspace({
       if (pinnedCloseConfirmRef.current?.tabId === tabId) {
         clearPinnedCloseConfirm();
       }
-      const toKill = store.getState().closeTab(tabId, { includePinned });
-      killSessions(toKill);
+      store.getState().closeTab(tabId, { includePinned });
     },
-    [clearPinnedCloseConfirm, killSessions, showToast, store, t],
+    [clearPinnedCloseConfirm, showToast, store, t],
   );
 
   const activeTabPinned = Boolean(activeTab?.pinned);
@@ -870,13 +898,10 @@ export function TerminalWorkspace({
 
   const handleRestartPane = useCallback(
     (paneId: string) => {
-      syncGroupsStore.getState().isolateOnReconnect(paneId);
-      const oldSessionId = store.getState().restartPane(paneId);
-      if (oldSessionId) {
-        void api.kill(oldSessionId).catch(() => {});
-      }
+      // TerminalPane owns shutdown, including a spawn that resolves after cleanup.
+      store.getState().restartPane(paneId);
     },
-    [api, store, syncGroupsStore],
+    [store],
   );
 
   // Capture membership before enqueueing. A delayed write must not reach a new
@@ -886,9 +911,11 @@ export function TerminalWorkspace({
     const ids = sync.getBroadcastTargets(sourcePaneId);
     if (!ids.length) return;
     const group = sync.groups.find((item) => item.memberPaneIds.includes(sourcePaneId));
+    const source = controllersRef.current.get(sourcePaneId);
     const targets = ids.map((id) => ({ id, controller: controllersRef.current.get(id) }));
     return () => {
-      if (!group || !syncGroupsStore.getState().groups.includes(group)) return;
+      if (!source || source !== controllersRef.current.get(sourcePaneId)
+        || !group || !syncGroupsStore.getState().groups.includes(group)) return;
       for (const { id, controller } of targets) {
         if (!controller || controller !== controllersRef.current.get(id)) continue;
         if (controller.isAtPrivilegePrompt?.() || controller.isInputPaused?.()
@@ -914,12 +941,13 @@ export function TerminalWorkspace({
       showToast(t("terminal.sync.disbanded"));
       return;
     }
-    if (tabPaneIds.length < 2) {
+    const live = tabPaneIds.filter(id => state.panes[id]?.sessionId && state.panes[id]?.status === "running");
+    if (live.length < 2 || !live.includes(tab.activePaneId)) {
       showToast(t("terminal.sync.needMultiplePanes"));
       return;
     }
-    sg.createGroup(formatTabTitle(tab, state.panes), tabPaneIds);
-    showToast(t("terminal.sync.enabledForTab", { count: tabPaneIds.length }));
+    sg.createGroup(formatTabTitle(tab, state.panes), live);
+    showToast(t("terminal.sync.enabledForTab", { count: live.length }));
   }, [showToast, store, syncGroupsStore, t]);
 
   const handleLaunchSavedProfile = useCallback((profile: SavedLocalTerminalProfile) => {
@@ -1012,6 +1040,13 @@ export function TerminalWorkspace({
     }
     const tiledId = store.getState().tileOpenTerminals(terminalTabs.map((tab) => tab.id));
     if (tiledId) {
+      // A capped grid can split a group between visible and background tabs.
+      // Require explicit opt-in for the new set of targets.
+      const tiled = store.getState().tabs.find(tab => tab.id === tiledId);
+      const moved = new Set(tiled?.kind === "terminal" ? collectPaneIds(tiled.root) : []);
+      const sync = syncGroupsStore.getState();
+      const affected = sync.groups.filter(group => group.memberPaneIds.some(id => moved.has(id)));
+      for (const group of affected) sync.disbandGroup(group.id);
       setTabScope("all");
       // The input target stayed mounted, so its usual mount/visibility focus
       // effect won't run when the toolbar or command palette gives up focus.
@@ -1022,9 +1057,9 @@ export function TerminalWorkspace({
           || workspace.current?.hidden || document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) return;
         controllersRef.current.get(tab.activePaneId)?.focus();
       });
-      showToast(t("terminal.tile.success", { count: Math.min(16, totalPanes) }));
+      showToast(t(affected.length ? "terminal.tile.syncStopped" : "terminal.tile.success", { count: moved.size }));
     }
-  }, [scopedTabs, showToast, store, t]);
+  }, [scopedTabs, showToast, store, syncGroupsStore, t]);
 
   function commandContextFor(paneId: string): QuickCommandContext {
     const pane = store.getState().panes[paneId];
@@ -1094,18 +1129,23 @@ export function TerminalWorkspace({
     handleRestartPane(paneId);
   }, [handleRestartPane, handleSelectSshSession, store]);
 
+  const scopedTabsRef = useRef(scopedTabs);
+  useLayoutEffect(() => {
+    scopedTabsRef.current = scopedTabs;
+  }, [scopedTabs]);
   const selectTabByIndex = useCallback(
     (index: number, selectLastIfFewer = false) => {
       if (!visible || renamingTabId || paletteOpen) return;
-      const target = selectLastIfFewer && scopedTabs.length < 9 ? scopedTabs.at(-1) : scopedTabs[index];
+      const current = scopedTabsRef.current;
+      const target = selectLastIfFewer && current.length < 9 ? current.at(-1) : current[index];
       if (target) store.getState().selectTab(target.id);
     },
-    [paletteOpen, renamingTabId, scopedTabs, store, visible],
+    [paletteOpen, renamingTabId, store, visible],
   );
   const cycleTab = useCallback((delta: -1 | 1) => {
     if (!visible || renamingTabId || paletteOpen) return;
-    store.getState().cycleTab(delta, scopedTabs);
-  }, [paletteOpen, renamingTabId, scopedTabs, store, visible]);
+    store.getState().cycleTab(delta, scopedTabsRef.current);
+  }, [paletteOpen, renamingTabId, store, visible]);
 
   useImperativeHandle(tabSelectorRef, () => selectTabByIndex, [selectTabByIndex]);
   useImperativeHandle(revealCommandRef, () => (paneId, commandId) => {
@@ -1246,7 +1286,7 @@ export function TerminalWorkspace({
           || controllersRef.current.get(paneId)?.isCommandRunning?.());
       }).length;
     if (active > 0) setCloseOthersConfirm({ keep: id, targets: others.map((tab) => tab.id), active });
-    else killSessions(state.closeOtherTabs(id));
+    else state.closeOtherTabs(id);
   };
 
   const sshHostSessions = useMemo(() => {
@@ -1276,6 +1316,118 @@ export function TerminalWorkspace({
     if (activeTab?.kind !== "terminal") return 0;
     return collectPaneIds(activeTab.root).filter((paneId) => panes[paneId]?.status === "disconnected").length;
   }, [activeTab, panes]);
+
+  const paneColorMode = palette ? undefined : colorMode;
+  const syncStatus = useMemo(() => {
+    const statuses = new Map(syncGroups.flatMap(group => group.memberPaneIds.map(id =>
+      [id, syncGroupsStore.getState().getPaneStatus(id)] as const)));
+    return (id: string) => statuses.get(id);
+  }, [syncGroups, syncGroupsStore]);
+  const renderSession = useCallback(({
+    pane, tabId, visible, isActive, isSplit, isZoomed, searchOpen, onHistoryChange, transferring,
+  }: WorkspacePaneProps) => {
+    const { paneId } = pane;
+    const uploadSession = api.remoteTransfers && api.readRemotePath ? remoteFileSession(pane) : undefined;
+    return (
+      <TerminalPane
+        key={pane.paneId}
+        api={api}
+        pane={pane}
+        settings={settings}
+        colorMode={paneColorMode}
+        visible={visible}
+        isActive={isActive}
+        isSplit={isSplit}
+        isZoomed={isZoomed}
+        isProduction={Boolean(pane.sshHostId && productionHostIds.has(pane.sshHostId))}
+        shellReconnectTarget={pane.sshHostId && !inlineAiOffline
+          ? sshReconnectTarget(hostById.get(pane.sshHostId), hostById) : undefined}
+        privilegeStatus={privilegeStatusByScope[pane.sshHostId ?? "local"]}
+        onFillPrivilegeSecret={opsApi && typeof opsApi.fillPrivilegeSecret === "function"
+          ? (sessionId: string, kind: PrivilegeSecretKind) => opsApi.fillPrivilegeSecret!(sessionId, pane.sshHostId ?? "local", kind)
+          : undefined}
+        onOpenPrivilegeSettings={opsApi && typeof opsApi.savePrivilegeSecret === "function"
+          ? () => setPrivilegeModalTarget({
+              scopeId: pane.sshHostId ?? "local",
+              label: pane.sshHostName || pane.shellName || t("terminal.detailsLocalShell"),
+            })
+          : undefined}
+        onOpenHostKeyCheck={pane.sshHostId && opsApi && typeof opsApi.checkHostKey === "function"
+          ? () => {
+              const found = hostById.get(pane.sshHostId!);
+              if (found) setHostKeyModalHost(found);
+            }
+          : undefined}
+        onInspectFailure={onOpenDetails && (() => {
+          store.getState().setActivePane(tabId, pane.paneId);
+          setInspectedCommand(undefined);
+          onOpenDetails();
+        })}
+        searchOpen={searchOpen}
+        codeNavigation={codeNavigation}
+        onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tabId, pane.paneId, document) : undefined}
+        onSendToAgent={onSendToAgent}
+        onSendAttachmentToAgent={onSendAttachmentToAgent}
+        inlineAiOffline={inlineAiOffline}
+        onOpenAiSettings={onOpenAiSettings}
+        onCommandHistoryChange={onHistoryChange}
+        hostActions={hostActions}
+        registerController={registerController}
+        onFocusPane={(id) => store.getState().setActivePane(tabId, id)}
+        onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
+        onPaneAttention={() => handlePaneAttention(tabId)}
+        onPaneActivity={() => store.getState().setTabUnreadOutput(tabId, true)}
+        onNotify={showToast}
+        onUploadFiles={uploadSession ? () => setRemoteFiles({
+          paneId, sessionId: uploadSession, focusPathOnOpen: false, uploadRequestId: crypto.randomUUID(),
+        }) : undefined}
+        onDropUploadToCwd={uploadSession && api.remoteTransfers && api.readRemotePath ? (token) => {
+          const transfers = api.remoteTransfers;
+          const readRemotePath = api.readRemotePath;
+          if (!transfers || !readRemotePath) return;
+          setRemoteFiles({ paneId, sessionId: uploadSession, focusPathOnOpen: false });
+          void (async () => {
+            let directory = pane.cwd;
+            if (!directory) {
+              const resolved = await readRemotePath(uploadSession, null, "directory").catch(() => undefined);
+              if (resolved?.kind === "directory") directory = resolved.path;
+            }
+            if (!directory) {
+              showToast(t("terminal.drop.remoteCwdUnavailable"));
+              return;
+            }
+            if (!token) {
+              reportDropLimit(remoteTransferStore, uploadSession, directory);
+              return;
+            }
+            await startRemoteTransfer(remoteTransferStore, transfers, uploadSession, {
+              kind: "uploadDrop",
+              directory,
+              token,
+              renameOnConflict: true,
+            });
+          })();
+        } : undefined}
+        remoteTransferInProgress={transferring}
+        syncStatus={syncStatus(paneId)}
+        onToggleSyncIsolated={(id, isolated) => syncGroupsStore.getState().setPaneIsolated(id, isolated)}
+        onLeaveSyncGroup={(id) => syncGroupsStore.getState().removePane(id)}
+        onBroadcastInput={handleBroadcastInput}
+        onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tabId, id, exitCode, signal, livedMs)}
+        onClosePane={(id) => handleClosePane(tabId, id)}
+        onRestartPane={handleRestartPane}
+        onSearchOpenChange={(id, open) =>
+          store.getState().setSearchPaneId(open ? id : undefined)
+        }
+      />
+    );
+  }, [
+    api, codeNavigation, codeReview, handleBroadcastInput, handleClosePane, handlePaneAttention,
+    handlePaneExit, handleRestartPane, hostActions, hostById, inlineAiOffline, onOpenAiSettings,
+    onOpenDetails, onSendAttachmentToAgent, onSendToAgent, opsApi, paneColorMode, privilegeStatusByScope,
+    productionHostIds, registerController, remoteTransferStore, settings, showToast, store, syncGroupsStore,
+    syncStatus, t,
+  ]);
 
   return (
     <section
@@ -1488,105 +1640,20 @@ export function TerminalWorkspace({
                 activeTabId={activeTabId}
                 onRatioChange={(tabId, splitId, ratio) => store.getState().setSplitRatio(tabId, splitId, ratio)}
                 renderPane={(paneId, tab) => {
-                  const tabVisible = visible && tab.id === activeTabId;
-                  const isSplit = tab.root.kind !== "pane";
                   const pane = panes[paneId];
                   if (!pane) return null;
-                  const uploadSession = api.remoteTransfers && api.readRemotePath ? remoteFileSession(pane) : undefined;
                   return (
-                    <TerminalPane
-                      key={pane.paneId}
-                      api={api}
+                    <WorkspacePane
+                      render={renderSession}
+                      tabId={tab.id}
                       pane={pane}
-                      settings={settings}
-                      colorMode={palette ? undefined : colorMode}
-                      visible={tabVisible && (!tab.zoomedPaneId || tab.zoomedPaneId === paneId)}
-                      isActive={tab.activePaneId === pane.paneId}
-                      isSplit={isSplit}
-                      isZoomed={tab.zoomedPaneId === pane.paneId}
-                      isProduction={Boolean(pane.sshHostId && productionHostIds.has(pane.sshHostId))}
-                      shellReconnectTarget={pane.sshHostId && !inlineAiOffline
-                        ? sshReconnectTarget(hostById.get(pane.sshHostId)) : undefined}
-                      privilegeStatus={privilegeStatusByScope[pane.sshHostId ?? "local"]}
-                      onFillPrivilegeSecret={opsApi && typeof opsApi.fillPrivilegeSecret === "function"
-                        ? (sessionId: string, kind: PrivilegeSecretKind) => opsApi.fillPrivilegeSecret!(sessionId, pane.sshHostId ?? "local", kind)
-                        : undefined}
-                      onOpenPrivilegeSettings={opsApi && typeof opsApi.savePrivilegeSecret === "function"
-                        ? () => setPrivilegeModalTarget({
-                            scopeId: pane.sshHostId ?? "local",
-                            label: pane.sshHostName || pane.shellName || t("terminal.detailsLocalShell"),
-                          })
-                        : undefined}
-                      onOpenHostKeyCheck={pane.sshHostId && opsApi && typeof opsApi.checkHostKey === "function"
-                        ? () => {
-                            const found = hostById.get(pane.sshHostId!);
-                            if (found) setHostKeyModalHost(found);
-                          }
-                        : undefined}
-                      onInspectFailure={onOpenDetails && (() => {
-                        store.getState().setActivePane(tab.id, pane.paneId);
-                        setInspectedCommand(undefined);
-                        onOpenDetails();
-                      })}
-                      searchOpen={searchPaneId === pane.paneId}
-                      codeNavigation={codeNavigation}
-                      onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
-                      onSendToAgent={onSendToAgent}
-                      onSendAttachmentToAgent={onSendAttachmentToAgent}
-                      inlineAiOffline={inlineAiOffline}
-                      onOpenAiSettings={onOpenAiSettings}
-                      onCommandHistoryChange={paneId === historyId ? syncPaneCommandHistory : undefined}
-                      hostActions={hostActions}
-                      registerController={registerController}
-                      onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
-                      onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
-                      onPaneAttention={() => handlePaneAttention(tab.id)}
-                      onPaneActivity={() => store.getState().setTabUnreadOutput(tab.id, true)}
-                      onNotify={showToast}
-                      onUploadFiles={uploadSession ? () => setRemoteFiles({
-                        paneId, sessionId: uploadSession, focusPathOnOpen: false, uploadRequestId: crypto.randomUUID(),
-                      }) : undefined}
-                      onDropUploadToCwd={uploadSession && api.remoteTransfers && api.readRemotePath ? (token) => {
-                        const transfers = api.remoteTransfers;
-                        const readRemotePath = api.readRemotePath;
-                        if (!transfers || !readRemotePath) return;
-                        setRemoteFiles({ paneId, sessionId: uploadSession, focusPathOnOpen: false });
-                        void (async () => {
-                          let directory = pane.cwd;
-                          if (!directory) {
-                            const resolved = await readRemotePath(uploadSession, null, "directory").catch(() => undefined);
-                            if (resolved?.kind === "directory") directory = resolved.path;
-                          }
-                          if (!directory) {
-                            showToast(t("terminal.drop.remoteCwdUnavailable"));
-                            return;
-                          }
-                          if (!token) {
-                            reportDropLimit(remoteTransferStore, uploadSession, directory);
-                            return;
-                          }
-                          await startRemoteTransfer(remoteTransferStore, transfers, uploadSession, {
-                            kind: "uploadDrop",
-                            directory,
-                            token,
-                            renameOnConflict: true,
-                          });
-                        })();
-                      } : undefined}
-                      remoteTransferInProgress={uploadSession === activeRemoteSession && transferring}
-                      syncStatus={syncGroupsStore.getState().getPaneStatus(pane.paneId)}
-                      onToggleSyncIsolated={(id, isolated) => syncGroupsStore.getState().setPaneIsolated(id, isolated)}
-                      onLeaveSyncGroup={(id) => syncGroupsStore.getState().removePane(id)}
-                      onBroadcastInput={handleBroadcastInput}
-                      onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tab.id, id, exitCode, signal, livedMs)}
-                      onClosePane={(id) => {
-                        syncGroupsStore.getState().removePane(id);
-                        handleClosePane(tab.id, id);
-                      }}
-                      onRestartPane={handleRestartPane}
-                      onSearchOpenChange={(id, open) =>
-                        store.getState().setSearchPaneId(open ? id : undefined)
-                      }
+                      visible={visible && tab.id === activeTabId && (!tab.zoomedPaneId || tab.zoomedPaneId === paneId)}
+                      isActive={tab.activePaneId === paneId}
+                      isSplit={tab.root.kind === "split"}
+                      isZoomed={tab.zoomedPaneId === paneId}
+                      searchOpen={searchPaneId === paneId}
+                      onHistoryChange={paneId === historyId ? syncPaneCommandHistory : undefined}
+                      transferring={Boolean(transferring && pane.sessionId === activeRemoteSession)}
                     />
                   );
                 }}
@@ -2039,7 +2106,7 @@ export function TerminalWorkspace({
                 setCloseOthersConfirm(undefined);
                 if (!state.tabs.some((tab) => tab.id === closeOthersConfirm.keep)) return;
                 state.selectTab(closeOthersConfirm.keep);
-                killSessions(closeOthersConfirm.targets.flatMap((tab) => state.closeTab(tab)));
+                for (const id of closeOthersConfirm.targets) state.closeTab(id);
               }}>{t("terminal.menu.closeOthers")}</Button>
             </div>
           </div>

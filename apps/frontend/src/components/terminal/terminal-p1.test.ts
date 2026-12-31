@@ -112,8 +112,11 @@ it("preserves a pending group's identity during unrelated membership edits", () 
   const state = store.getState();
   state.createGroup("ab", ["a", "b"]);
   const group = store.getState().groups[0];
+  state.createGroup("e", ["e"]);
   state.createGroup("cd", ["c", "d"]);
   state.removePane("c");
+  expect(state.getPaneStatus("d")).toBeUndefined();
+  expect(state.getPaneStatus("e")).toBeDefined();
   state.setPaneIsolated("a", false);
   expect(store.getState().groups[0]).toBe(group);
   expect(state.addPaneToGroup("missing", "x")).toBe(false);

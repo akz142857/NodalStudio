@@ -824,6 +824,42 @@ describe("terminal input boundaries", () => {
     expect(writes()).toEqual([["pane-2", "one\rtwo"], ["pane-2", "\r"]]);
   });
 
+  it("preserves a draft at a secondary prompt until the next primary prompt", async () => {
+    const { active, chip, writes } = await setup();
+    await act(() => { commitText(active.textarea!, "echo partial"); return Promise.resolve(); });
+    await act(() => new Promise<void>(done => active.write("\r\n" + osc133("A;k=s") + "continue> ", done)));
+    chip();
+    expect(await ui.findByText(/draft present/)).toBeVisible();
+    expect(writes()).toEqual([["running-cli", "echo partial"]]);
+    fireEvent.click(ui.getByRole("button", { name: "Cancel" }));
+    await act(() => new Promise<void>(done => active.write("\r\n" + osc133("A") + "project> ", done)));
+    chip();
+    await waitFor(() => expect(writes().at(-1)).toEqual(["running-cli", "echo test\r"]));
+  });
+
+  it.each(["prompt", "edit", "sensitive"] as const)("checks the next line after a fast integrated shell response (%s)", async (mode) => {
+    const { active, writes, writeToPty } = await setup();
+    let finish!: () => void;
+    writeToPty.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    await act(async () => {
+      fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "echo one\necho two", items: [], files: [] } });
+      await Promise.resolve();
+    });
+    const line = ui.getByRole("button", { name: "Send line by line" });
+    await waitFor(() => expect(line).toBeEnabled());
+    fireEvent.click(line);
+    await waitFor(() => expect(writes()).toEqual([["running-cli", "echo one\r"]]));
+    // The first program can finish and print the next prompt before the write ACK.
+    const prompt = mode === "sensitive" ? "Password: " : "project> ";
+    await act(() => new Promise<void>(done => active.write(
+      osc133("C") + "one\r\n" + osc133("D;0") + osc133("A") + prompt, done)));
+    if (mode === "edit") act(() => commitText(active.textarea!, "manual"));
+    await act(async () => { finish(); await new Promise(resolve => setTimeout(resolve, 150)); });
+    const expected = [["running-cli", "echo one\r"]];
+    if (mode !== "sensitive") expected.push(["running-cli", mode === "edit" ? "manual" : "echo two"]);
+    expect(writes()).toEqual(expected);
+  });
+
   it("stops a slow line sender when the user leaves the pane before the first ACK", async () => {
     const { active, writes, writeToPty, spawn } = await setup();
     let finish!: () => void;
@@ -872,6 +908,33 @@ describe("terminal input boundaries", () => {
     expect(writeToPty.mock.calls.map(([, bytes]) => typeof bytes === "string" ? bytes : new TextDecoder().decode(bytes)).join(""))
       .toBe("\x1b[Z\x1b[A\x1b[B\x1b[D\x1b[C\x1b\x1bOA");
   });
+});
+
+it("keeps an inline AI insertion and the next Return in its original pane during broadcast", async () => {
+  const { term, spawn, terminals, writeToPty } = await openLiveTerminal("normal", {
+    previewInlineAiCommand: ({ prompt }) => Promise.resolve({
+      origin: "https://fixture.example", model: "fixture", userPrompt: prompt, reviewKey: "confirmed",
+    }),
+    suggestInlineAiCommand: () => Promise.resolve({
+      command: "pwd", explanation: "Print the working directory", model: "fixture",
+      risk: { level: "readOnly", requiresExplicitConfirmation: false, reasons: [], categories: [] },
+    }),
+  });
+  fireEvent.keyDown(term.textarea!, { key: "d", code: "KeyD", keyCode: 68, metaKey: true });
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+  fireEvent.click(ui.getByRole("button", { name: /Toggle Broadcast Sync/ }));
+  const active = terminals.at(-1) as WorkspaceTerminal;
+  act(() => key(active.textarea!, "keydown", "i", 73, { metaKey: true }));
+  fireEvent.change(await ui.findByRole("textbox", { name: /Describe a command/ }), { target: { value: "Show my directory" } });
+  fireEvent.click(ui.getByRole("button", { name: "Preview request" }));
+  fireEvent.click(await ui.findByRole("button", { name: "Generate" }));
+  writeToPty.mockClear();
+  fireEvent.click(await ui.findByRole("button", { name: "Insert in terminal" }));
+  expect(await ui.findByText("Isolated (not syncing)")).toBeVisible();
+  fireEvent.keyDown(active.textarea!, { key: "Enter", keyCode: 13 });
+  await act(() => Promise.resolve());
+  expect(writeToPty.mock.calls.map(([session, data]) =>
+    [session, typeof data === "string" ? data : new TextDecoder().decode(data)])).toEqual([["pane-2", "pwd"], ["pane-2", "\r"]]);
 });
 
 it("runs an inline AI command only into the original terminal at a confirmed empty prompt", async () => {
@@ -1232,6 +1295,60 @@ it("extracts bounded head+tail command output in O(maxChars) while omitting midd
       expect(bounded.text).toContain("lines omitted");
       expect(bounded.text).not.toContain("middle noise line 600");
     }
+  } finally { term.dispose(); }
+});
+
+it("preserves output fitting a small budget and counts the omission marker against the limit", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    const head = "first output";
+    const output = head + "\nlast";
+    await write(osc133("A") + "build\r\n" + osc133("C") + head + "\r\nlast" + osc133("D;0"));
+    const id = history.latestCommand()!.id;
+    expect(history.readCommandOutput(id, { maxChars: output.length })).toMatchObject({ ok: true, text: output });
+    const short = history.readCommandOutput(id, { maxChars: output.length - 1 });
+    if (!short.ok) throw Error(short.reason);
+    expect(short.omittedLines).toBeGreaterThan(0);
+    expect(short.text.length).toBeLessThan(output.length);
+    expect(history.copyLastOutput()).toBe(output);
+  } finally { term.dispose(); }
+});
+
+it("attributes selections to output segments without relabeling a command or the next prompt", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    await write(osc133("A") + "build\r\n" + osc7("localhost/A") + osc133("C") +
+      "first" + osc7("localhost/B") + "second" + osc133("D;0") + osc133("A") + "next> ");
+    expect(history.latestCommand()?.cwd).toBe("/A");
+    term.select(5, 1, 6);
+    expect(history.commandForSelection()?.cwd).toBe("/B");
+    term.select(4, 1, 2);
+    expect(history.commandForSelection()?.cwd).toBeUndefined();
+    term.select(11, 1, 4);
+    expect(history.commandForSelection()).toBeUndefined();
+    term.select(5, 1, 7);
+    expect(history.commandForSelection()).toBeUndefined();
+    expect(history.latestCommand()?.cwd).toBe("/A");
+  } finally { term.dispose(); }
+});
+
+it("bounds repeated wrapped history lookups and remaps frozen rows after reflow and trim", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    term.options.scrollback = 2000;
+    const output = "a".repeat(term.cols * 30 - 1) + "界尾";
+    await write((osc133("A") + "build\r\n" + osc133("C") + output + osc133("D;0") + "\r\n").repeat(12));
+    const first = history.listCommands()[0];
+    term.select(0, 1, 10);
+    const reads = vi.spyOn(term.buffer.normal, "getLine");
+    expect(history.listCommands().every(c => c.hasLiveOutput)).toBe(true);
+    expect(history.commandForSelection()?.id).toBe(first.id);
+    expect(reads.mock.calls.length).toBeLessThan(150);
+    reads.mockRestore();
+    term.resize(51, 18);
+    expect(history.readCommandOutput(first.id)).toMatchObject({ ok: true, text: output });
+    await write("trim\r\n".repeat(2050));
+    expect(history.readCommandOutput(first.id)).toMatchObject({ ok: false, reason: "evicted" });
   } finally { term.dispose(); }
 });
 
@@ -1705,6 +1822,40 @@ describe("Terminal IME input", () => {
     }
   });
 });
+
+it.runIf(process.env.NODAL_TERMINAL_BENCH)("measures history reads over 128 commands with 96 wrapped rows each", async () => {
+  const { term, history, write } = await openHistory();
+  try {
+    term.options.scrollback = 16_000;
+    const output = "x".repeat(term.cols * 96 - 1);
+    await write((osc133("A") + "$ build\r\n" + osc7("localhost/project") + osc133("C;cmd=build")
+      + output + osc133("D;0") + "\r\n").repeat(128));
+    const commands = history.listCommands();
+    expect(commands.filter(c => c.hasLiveOutput)).toHaveLength(128);
+    term.select(0, 1, 10);
+    expect(history.commandForSelection()?.id).toBe(commands[0].id);
+    const cases: [string, () => number][] = [
+      ["listCommands", () => history.listCommands().length],
+      ["commandForSelection (oldest)", () => history.commandForSelection()!.seq],
+      ["readCommandOutput (1000 chars)", () => {
+        const result = history.readCommandOutput(commands[0].id, { maxChars: 1000 });
+        if (!result.ok) throw Error(result.reason);
+        return result.text.length;
+      }],
+    ];
+    for (const [name, run] of cases) {
+      let sink = run();
+      const samples = Array.from({ length: 9 }, () => {
+        let n = 0;
+        const start = performance.now();
+        do { sink += run(); n++; } while (performance.now() - start < 30);
+        return (performance.now() - start) / n;
+      });
+      process.stdout.write(JSON.stringify({ name, samples, medianMs: [...samples].sort((a, b) => a - b)[4] }) + "\n");
+      expect(sink).toBeGreaterThan(0);
+    }
+  } finally { term.dispose(); }
+}, 60_000);
 
 it.runIf(process.env.NODAL_TERMINAL_BENCH)("measures paste transforms and bounded history", async () => {
   const { collapsePasteToSingleLine, stripTrailingNewlines } = await import("./terminal-clipboard");

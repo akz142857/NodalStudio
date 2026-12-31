@@ -1,16 +1,19 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 
 /** One cancellable attempt after a confirmed outage. A failed login cannot arm another. */
-export function SshReconnectCountdown({ onRetry, onCancel }: { onRetry: () => void; onCancel: () => void }) {
+export function SshReconnectCountdown({ deadline, onRetry, onCancel }: {
+  deadline: number;
+  onRetry: () => void;
+  onCancel: () => void;
+}) {
   const { t } = useI18n();
   const [seconds, setSeconds] = useState(() => navigator.onLine ? 3 : null);
   const retry = useEffectEvent(onRetry);
   const cancel = useEffectEvent(onCancel);
-  useEffect(() => {
+  useLayoutEffect(() => {
     let onlineSince = navigator.onLine ? Date.now() : undefined;
-    const networkDeadline = Date.now() + 30_000;
     const changed = () => {
       onlineSince = navigator.onLine ? Date.now() : undefined;
       setSeconds(navigator.onLine ? 3 : null);
@@ -19,8 +22,8 @@ export function SshReconnectCountdown({ onRetry, onCancel }: { onRetry: () => vo
       const now = Date.now();
       // A late return still gets the full cancellation window. Never reconnect
       // if the WebView wakes from a long suspension with a stale countdown.
-      if (now >= networkDeadline && (onlineSince === undefined || onlineSince >= networkDeadline
-        || !navigator.onLine || now >= networkDeadline + 3_000)) {
+      if (now >= deadline && (onlineSince === undefined || onlineSince >= deadline
+        || !navigator.onLine || now >= deadline + 3_000)) {
         window.clearInterval(timer);
         cancel();
       } else if (onlineSince !== undefined && navigator.onLine) {
@@ -39,7 +42,7 @@ export function SshReconnectCountdown({ onRetry, onCancel }: { onRetry: () => vo
       window.removeEventListener("online", changed);
       window.removeEventListener("offline", changed);
     };
-  }, []);
+  }, [deadline]);
 
   return (
     <span className="terminal-ssh-countdown">

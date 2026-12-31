@@ -32,6 +32,7 @@ const MAX_ROWS: u16 = 500;
 #[allow(dead_code)]
 pub(crate) enum TerminalConnectionState {
     Connecting,
+    Unverified,
     Active,
     LinkDown,
     Reconnecting,
@@ -546,7 +547,13 @@ impl PtySession {
                                 if connected {
                                     ssh_active = true;
                                     let _ = emit(TerminalStreamEvent::ConnectionState {
-                                        state: TerminalConnectionState::Active,
+                                        // A PTY can print a password prompt or error before
+                                        // login. Without a private socket we cannot tell.
+                                        state: if ssh_control_socket.is_some() {
+                                            TerminalConnectionState::Active
+                                        } else {
+                                            TerminalConnectionState::Unverified
+                                        },
                                         reason: None,
                                     });
                                 }

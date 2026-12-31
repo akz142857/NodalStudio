@@ -26,6 +26,7 @@ export interface TerminalInlineAiOverlayProps {
   selection?: string;
   selectionCwd?: string;
   onPreview?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiPreview>;
+  onCancel?: (reviewKey: string) => Promise<void>;
   onSuggest?: (input: TerminalInlineAiInput, reviewKey: string) => Promise<TerminalInlineAiSuggestion>;
   onInsertCommand: (command: string, execute: boolean) => boolean;
   onCopyCommand: (command: string) => void;
@@ -61,13 +62,13 @@ function hasUnsafeControlChar(character: string) {
 
 export function TerminalInlineAiOverlay({
   shell, cwd, isRemote, isProduction, offline, readRecentError, recentErrorCwd, selection, selectionCwd,
-  onPreview, onSuggest, onInsertCommand, onCopyCommand, onSendToAgent, onOpenSettings, onClose,
+  onPreview, onCancel, onSuggest, onInsertCommand, onCopyCommand, onSendToAgent, onOpenSettings, onClose,
 }: TerminalInlineAiOverlayProps) {
   const { t } = useI18n();
   const [prompt, setPrompt] = useState("");
   const [recentError, setRecentError] = useState<string>();
   const [includeSelection, setIncludeSelection] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [pending, setPending] = useState<TerminalInlineAiInput>();
   const [error, setError] = useState<string>();
   const [unconfigured, setUnconfigured] = useState(false);
   const [review, setReview] = useState<{
@@ -77,7 +78,8 @@ export function TerminalInlineAiOverlay({
   }>();
   const [copied, setCopied] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const requestInFlight = useRef(false);
+  const requestInFlight = useRef<symbol | undefined>(undefined);
+  const releaseReview = useRef<(() => void) | undefined>(undefined);
   const copyTimerRef = useRef<number | undefined>(undefined);
   const locked = offline || !onSuggest || !onPreview;
   const availability = offline ? t("terminal.inlineAi.offline") : !onSuggest || !onPreview
@@ -90,11 +92,20 @@ export function TerminalInlineAiOverlay({
   }), [locked, shell, cwd, isRemote, isProduction, recentError, recentErrorCwd, includeSelection, selection, selectionCwd]);
   const input = useMemo(() => context && { ...context, prompt: prompt.trim() }, [context, prompt]);
   const current = review?.input === input ? review : undefined;
+  const loading = Boolean(input && pending === input);
   const suggestion = current?.suggestion;
 
   useLayoutEffect(() => {
     inputRef.current?.focus({ preventScroll: true });
   }, []);
+
+  // An old request must not lock the new pane, deliver an alert into it, or
+  // continue waiting for a native permit after the user has left the pane.
+  useLayoutEffect(() => () => {
+    requestInFlight.current = undefined;
+    releaseReview.current?.();
+    releaseReview.current = undefined;
+  }, [input]);
 
   useEffect(() => () => {
     if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
@@ -112,29 +123,48 @@ export function TerminalInlineAiOverlay({
 
   const request = async (preview?: TerminalInlineAiPreview) => {
     if (!input?.prompt || !onPreview || !onSuggest || requestInFlight.current) return;
-    requestInFlight.current = true;
+    const ticket = Symbol();
+    requestInFlight.current = ticket;
+    inputRef.current?.focus({ preventScroll: true });
     setUnconfigured(false);
     setError(undefined);
     setCopied(false);
-    setLoading(true);
+    setPending(input);
     try {
       if (preview) {
         const result = await onSuggest(input, preview.reviewKey);
+        if (requestInFlight.current !== ticket) return;
+        releaseReview.current = undefined;
+        if (result.model !== preview.model) throw new Error("[NODAL_AI_ERR:PROVIDER_CHANGED]");
         setReview({ input, preview, suggestion: result });
       } else {
         setReview(undefined);
-        setReview({ input, preview: await onPreview(input) });
+        const prepared = await onPreview(input);
+        const release = () => { void onCancel?.(prepared.reviewKey).catch(() => {}); };
+        if (requestInFlight.current !== ticket) {
+          release();
+          return;
+        }
+        releaseReview.current = release;
+        setReview({ input, preview: prepared });
       }
     } catch (reason) {
+      if (requestInFlight.current !== ticket) return;
+      releaseReview.current?.();
+      releaseReview.current = undefined;
       setReview(undefined);
       const message = reason instanceof Error ? reason.message : String(reason);
       if (message.includes("[NODAL_AI_ERR:NO_AI_PROVIDER]")) setUnconfigured(true);
       else if (message.includes("[NODAL_AI_ERR:POLICY_BLOCKED]")) setError(t("terminal.inlineAi.policyBlocked"));
       else if (message.includes("[NODAL_AI_ERR:PROVIDER_CHANGED]")) setError(t("terminal.inlineAi.providerChanged"));
+      else if (message.includes("[NODAL_AI_ERR:PREVIEW_EXPIRED]")) setError(t("terminal.inlineAi.expired"));
+      else if (message.includes("[NODAL_AI_ERR:BUSY]")) setError(t("terminal.inlineAi.busy"));
       else setError(message.includes("[NODAL_AI_ERR:OFFLINE]") ? t("terminal.inlineAi.offline") : message);
     } finally {
-      requestInFlight.current = false;
-      setLoading(false);
+      if (requestInFlight.current === ticket) {
+        requestInFlight.current = undefined;
+        setPending(undefined);
+      }
     }
   };
 

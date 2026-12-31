@@ -1,6 +1,6 @@
 import { useMemo, useRef, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
-import { clampSplitRatio, computeSplitLayout } from "./terminal-tree";
+import { clampSplitRatio, getSplitLayout } from "./terminal-tree";
 import type { TerminalSessionTab, TerminalTabModel } from "./terminal-types";
 
 export interface TerminalSplitTreeProps {
@@ -33,7 +33,7 @@ export function TerminalSplitTree({
   // The canvas owns the panes across *all* tabs. Moving a pane into a grid
   // changes its geometry and callbacks only. Unmount still means close the PTY.
   const layouts = useMemo(() => tabs.flatMap((tab) =>
-    tab.kind === "terminal" ? [{ tab, ...computeSplitLayout(tab.root) }] : [],
+    tab.kind === "terminal" ? [{ tab, ...getSplitLayout(tab.root) }] : [],
   ), [tabs]);
   const sortedPanes = useMemo(() => layouts.flatMap(({ tab, panes }) =>
     panes.map(rect => ({ tab, rect })),

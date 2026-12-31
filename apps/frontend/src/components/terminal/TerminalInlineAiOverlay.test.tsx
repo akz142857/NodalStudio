@@ -166,3 +166,64 @@ it("keeps draft handoff available without a preview-capable runtime", () => {
   expect(onSuggest).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Continue in Agents" })).toBeEnabled();
 });
+
+it("cancels an old request when the target changes, even if the provider responds late", async () => {
+  let fail!: (error: Error) => void;
+  const old = new Promise<never>((_, reject) => { fail = reject; });
+  const onCancel = vi.fn().mockResolvedValue(undefined);
+  const onPreview = vi.fn().mockResolvedValueOnce(preview).mockResolvedValue({ ...preview, reviewKey: "new" });
+  const props = {
+    isRemote: false, isProduction: false, onPreview, onCancel,
+    onSuggest: vi.fn().mockReturnValueOnce(old).mockResolvedValue(suggestion),
+    onInsertCommand: vi.fn(), onCopyCommand: vi.fn(), onClose: vi.fn(),
+  };
+  const view = render(<TerminalInlineAiOverlay {...props} cwd="/a" />);
+  const editor = typePrompt();
+  fireEvent.click(await previewRequest());
+  expect(editor).toHaveAttribute("readonly");
+  view.rerender(<TerminalInlineAiOverlay {...props} cwd="/b" />);
+  expect(editor).not.toHaveAttribute("readonly");
+  expect(onCancel).toHaveBeenCalledExactlyOnceWith(preview.reviewKey);
+  fireEvent.click(await previewRequest());
+  expect(await screen.findByRole("button", { name: "Run" })).toBeEnabled();
+  await act(async () => { fail(new Error("late error")); await old.catch(() => {}); });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
+});
+
+it("releases an unused late preview and discards pending generation on unmount", async () => {
+  let ready!: (value: TerminalInlineAiPreview) => void;
+  const old = new Promise<TerminalInlineAiPreview>(resolve => { ready = resolve; });
+  const onCancel = vi.fn().mockResolvedValue(undefined);
+  const props = {
+    isRemote: true, isProduction: false, onCancel,
+    onPreview: vi.fn().mockReturnValueOnce(old).mockResolvedValue({ ...preview, reviewKey: "new" }),
+    onSuggest: vi.fn(() => new Promise<never>(() => {})),
+    onInsertCommand: vi.fn(), onCopyCommand: vi.fn(), onClose: vi.fn(),
+  };
+  const view = render(<TerminalInlineAiOverlay {...props} />);
+  typePrompt();
+  fireEvent.click(screen.getByRole("button", { name: "Preview request" }));
+  view.rerender(<TerminalInlineAiOverlay {...props} offline />);
+  expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly");
+  await act(() => { ready(preview); return old; });
+  expect(onCancel).toHaveBeenCalledExactlyOnceWith(preview.reviewKey);
+  expect(screen.queryByRole("button", { name: "Generate" })).toBeNull();
+  view.rerender(<TerminalInlineAiOverlay {...props} />);
+  fireEvent.click(await previewRequest());
+  view.unmount();
+  expect(onCancel).toHaveBeenLastCalledWith("new");
+});
+
+it("does not offer a command from a different model than the preview", async () => {
+  const onInsertCommand = vi.fn();
+  render(<TerminalInlineAiOverlay isRemote={false} isProduction={false}
+    onPreview={vi.fn().mockResolvedValue(preview)} onSuggest={vi.fn().mockResolvedValue({ ...suggestion, model: "other" })}
+    onInsertCommand={onInsertCommand} onCopyCommand={vi.fn()} onClose={vi.fn()} />);
+  const editor = typePrompt();
+  fireEvent.click(await previewRequest());
+  expect(await screen.findByRole("alert")).toHaveTextContent(/preview the request again/i);
+  expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
+  fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+  expect(onInsertCommand).not.toHaveBeenCalled();
+});
