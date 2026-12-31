@@ -1,4 +1,4 @@
-import { canvasToolButton } from "../test/canvas-tools";
+import { canvasToolButton, openCanvasTools } from "../test/canvas-tools";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { ReactFlowProps } from "@xyflow/react";
@@ -8,6 +8,7 @@ import { defaultAppSettings } from "../platform";
 import { reportSemantics, reportSnapshot } from "../test/schema-report-fixture";
 import { SchemaCanvas, type SchemaCanvasProps } from "./SchemaCanvas";
 import { inferenceReviewSnapshot } from "../test/inference-review-fixture";
+import { diagramAfter, diagramBefore, diagramChangeSet } from "../test/diagram-comparison-fixture";
 
 // Keep the real store and components; deliver edge activation without jsdom geometry.
 const flow = vi.hoisted(() => ({ props: undefined as ReactFlowProps<TableNode, FieldEdge> | undefined }));
@@ -23,8 +24,9 @@ vi.mock("../graph/elk-layout", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../graph/elk-layout")>();
   return { ...actual, layoutSchemaGraph: (nodes: TableNode[]) => Promise.resolve(nodes) };
 });
+const desktopSemantics = { ...reportSemantics, logicalRelationships: reportSemantics.logicalRelationships.map((row) => ({ ...row, editVersion: 0 })) };
 function CanvasHarness(props: Partial<SchemaCanvasProps>) {
-  return <div style={{ width: 1200, height: 700 }}><SchemaCanvas snapshot={reportSnapshot} semantics={reportSemantics} query="" canvasSettings={defaultAppSettings().canvas} onSelectTable={() => {}} runtimeKind="desktop" {...props} /></div>;
+  return <div style={{ width: 1200, height: 700 }}><SchemaCanvas snapshot={reportSnapshot} semantics={desktopSemantics} query="" canvasSettings={defaultAppSettings().canvas} onSelectTable={() => {}} runtimeKind="desktop" {...props} /></div>;
 }
 const logicalEdge = () => flow.props?.edges?.find((edge) => edge.id === "logical.private-logical-id.0");
 async function selectLogicalEdge() {
@@ -48,6 +50,51 @@ describe("Model relationship deletion", () => {
     onCreateLogicalRelationship: vi.fn(),
   };
 
+  it("locks an older canvas once a newer snapshot is known, even without an explicit history flag", async () => {
+    const remove = vi.fn();
+    const actions = { ...relationshipActions, onDeleteLogicalRelationship: remove };
+    const { rerender } = render(<CanvasHarness {...actions} />);
+    await selectLogicalEdge();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete…" }));
+    rerender(<CanvasHarness {...actions} latestSnapshotId="new-capture" />);
+    expect(screen.queryByRole("dialog", { name: "Delete model relationship?" })).toBeNull();
+    openCanvasTools();
+    expect(screen.queryByRole("button", { name: "Manage relationships" })).toBeNull();
+    rerender(<CanvasHarness {...actions} latestSnapshotId={reportSnapshot.id} />);
+    expect(screen.queryByRole("dialog", { name: "Delete model relationship?" })).toBeNull();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps historical edges inspectable but blocks editing, even with write callbacks supplied", async () => {
+    const remove = vi.fn();
+    const actions = { ...relationshipActions, onDeleteLogicalRelationship: remove, onUpdateLogicalRelationship: vi.fn(),
+      onIgnoreRelationshipInference: vi.fn(), onRestoreRelationshipInference: vi.fn() };
+    const { rerender } = render(<CanvasHarness {...actions} />);
+    fireEvent.click(canvasToolButton("Manage relationships"));
+    expect(screen.getByRole("dialog", { name: "Relationships" })).toBeVisible();
+    rerender(<CanvasHarness {...actions} temporaryViewKind="historical" />);
+    expect(screen.queryByRole("dialog", { name: "Relationships" })).toBeNull();
+    openCanvasTools();
+    expect(screen.queryByRole("button", { name: "Manage relationships" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review candidates" })).toBeNull();
+    await selectLogicalEdge();
+    expect(screen.getByRole("complementary", { name: "Relationship details" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Delete…" })).toBeNull();
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.queryByRole("dialog", { name: "Delete model relationship?" })).toBeNull();
+    expect(remove).not.toHaveBeenCalled();
+    rerender(<CanvasHarness {...actions} />);
+    expect(screen.queryByRole("dialog", { name: "Relationships" })).toBeNull();
+  });
+
+  it("keeps comparison diagrams read-only when the after side is the latest snapshot", () => {
+    render(<CanvasHarness {...relationshipActions} snapshot={diagramAfter} beforeSnapshot={diagramBefore} changeSet={diagramChangeSet}
+      latestSnapshotId={diagramAfter.id} onDeleteLogicalRelationship={vi.fn()} />);
+    openCanvasTools();
+    expect(screen.queryByRole("button", { name: "Manage relationships" })).toBeNull();
+    expect(flow.props?.nodesConnectable).toBe(false);
+  });
+
   it("opens the inferred review queue without enabling canvas suggestions", async () => {
     render(<CanvasHarness snapshot={inferenceReviewSnapshot} semantics={{ ...reportSemantics, logicalRelationships: [] }} canvasSettings={{ ...defaultAppSettings().canvas, showInferredRelationships: false }}
       onValidateLogicalRelationship={vi.fn().mockResolvedValue({ valid: true, compatible: true, duplicate: false, physicalExists: false, suggestedCardinality: "manyToOne", status: "active", messages: [] })}
@@ -64,7 +111,7 @@ describe("Model relationship deletion", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const removed = vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined);
     function DeletionHarness() {
-      const [semantics, setSemantics] = useState(reportSemantics);
+      const [semantics, setSemantics] = useState(desktopSemantics);
       return <CanvasHarness {...relationshipActions} semantics={semantics} onDeleteLogicalRelationship={async (id) => {
         await removed(id);
         setSemantics((current) => ({ ...current, logicalRelationships: current.logicalRelationships.filter((item) => item.id !== id) }));
@@ -108,6 +155,18 @@ describe("Model relationship deletion", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete relationship" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(remove).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the version seen when opening a delete dialog even if live semantics refresh", async () => {
+    const remove = vi.fn().mockResolvedValue(undefined);
+    const actions = { ...relationshipActions, onDeleteLogicalRelationship: remove };
+    const { rerender } = render(<CanvasHarness {...actions} />);
+    await selectLogicalEdge();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete…" }));
+    const changed = { ...desktopSemantics.logicalRelationships[0], name: "Edited elsewhere", editVersion: 1 };
+    rerender(<CanvasHarness {...actions} semantics={{ ...desktopSemantics, logicalRelationships: [changed] }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Delete relationship" }));
+    await waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(changed.id, 0));
   });
 
   it("confirms manager deletion and drops the pending request when the source changes", () => {

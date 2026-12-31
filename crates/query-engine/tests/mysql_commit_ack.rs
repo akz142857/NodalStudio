@@ -118,7 +118,7 @@ async fn mysql_table_save_can_commit_after_acknowledgement_timeout() {
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::time::resume();
     let response = save.await;
-    let observed = tokio::time::timeout(Duration::from_secs(10), async {
+    let committed_rows = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let rows: Vec<String> = sqlx::query_scalar("SELECT status FROM qa_mysql_late_commit")
                 .fetch_all(&mut observer)
@@ -140,7 +140,7 @@ async fn mysql_table_save_can_commit_after_acknowledgement_timeout() {
         "{response:?}"
     );
     assert_eq!(
-        observed.expect("another session sees the committed insert"),
+        committed_rows.expect("another session sees the committed insert"),
         ["once"]
     );
 }

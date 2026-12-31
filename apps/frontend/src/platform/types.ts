@@ -625,6 +625,8 @@ export type LogicalRelationshipOrigin = "manual" | "confirmedInference" | "impor
 
 export interface LogicalRelationship {
   id: string;
+  /** Only desktop edit sessions carry the local optimistic concurrency token. */
+  editVersion?: number;
   sourceId: string;
   name: string;
   source: RelationshipEndpoint;
@@ -646,6 +648,7 @@ export interface IgnoredRelationshipInference {
 
 export interface SaveLogicalRelationshipInput {
   id?: string;
+  expectedVersion?: number;
   sourceId: string;
   name: string;
   source: RelationshipEndpoint;
@@ -865,6 +868,9 @@ export type OperationType =
   | "addEnum"
   | "dropEnum"
   | "alterEnum"
+  | "addSequence" | "dropSequence" | "alterSequence"
+  | "addCustomType" | "dropCustomType" | "alterCustomType"
+  | "addExtension" | "dropExtension" | "alterExtension"
   | "addProgram" | "dropProgram" | "alterProgram" | "alterDependencies";
 
 export type RiskLevel = "informational" | "low" | "medium" | "high";
@@ -1305,7 +1311,7 @@ export interface NodalStudioPlatform {
   previewRelationshipBatch(input: import("./relationship-batches").ReviewRequest): Promise<import("./relationship-batches").ReviewPreview>;
   applyRelationshipBatch(input: import("./relationship-batches").ApplyReviewBatch): Promise<import("./relationship-batches").ReviewBatch>;
   listRelationshipBatches(sourceId: string): Promise<import("./relationship-batches").ReviewBatch[]>;
-  undoRelationshipBatch(sourceId: string, batchId: string): Promise<import("./relationship-batches").ReviewBatch>;
+  undoRelationshipBatch(sourceId: string, batchId: string, snapshotId: string): Promise<import("./relationship-batches").ReviewBatch>;
   listLogicalRelationships(sourceId: string): Promise<LogicalRelationship[]>;
   validateLogicalRelationship(input: {
     sourceId: string;
@@ -1313,11 +1319,11 @@ export interface NodalStudioPlatform {
     target: RelationshipEndpoint;
     relationshipId?: string;
   }): Promise<RelationshipValidation>;
-  createLogicalRelationship(input: SaveLogicalRelationshipInput): Promise<LogicalRelationship>;
-  updateLogicalRelationship(input: SaveLogicalRelationshipInput): Promise<LogicalRelationship>;
-  deleteLogicalRelationship(sourceId: string, relationshipId: string): Promise<boolean>;
-  ignoreRelationshipInference(sourceId: string, relationshipKey: string): Promise<IgnoredRelationshipInference>;
-  restoreRelationshipInference(sourceId: string, relationshipKey: string): Promise<boolean>;
+  createLogicalRelationship(input: SaveLogicalRelationshipInput, snapshotId: string): Promise<LogicalRelationship>;
+  updateLogicalRelationship(input: SaveLogicalRelationshipInput, snapshotId: string): Promise<LogicalRelationship>;
+  deleteLogicalRelationship(sourceId: string, relationshipId: string, snapshotId: string, expectedVersion: number): Promise<boolean>;
+  ignoreRelationshipInference(sourceId: string, relationshipKey: string, snapshotId: string): Promise<IgnoredRelationshipInference>;
+  restoreRelationshipInference(sourceId: string, relationshipKey: string, snapshotId: string): Promise<boolean>;
   listIgnoredRelationshipInferences(sourceId: string): Promise<IgnoredRelationshipInference[]>;
   saveAnnotation(input: SaveAnnotationInput): Promise<ObjectAnnotation>;
   saveDomainGroup(input: SaveDomainGroupInput): Promise<DomainGroup>;

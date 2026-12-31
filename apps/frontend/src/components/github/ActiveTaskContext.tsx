@@ -10,6 +10,7 @@ import {
 } from "react";
 import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import type { PipelineDraftPrProof } from "../../platform/agent-pipeline";
+import { checkoutStamp, evidenceTaskBinding, evidenceTaskSession } from "../agents/task-evidence";
 import { worktreePathKey } from "../agents/worktree-path-key";
 import { taskRefKey } from "../code-view/code-parallel";
 import {
@@ -22,13 +23,19 @@ import type { AgentTaskEvidenceBundle, AgentTaskRecord, TaskSchemaComparison } f
 const STORAGE_PREFIX = "nodalstudio:github:active-task:";
 const DISMISSED_SENTINEL = "__dismissed__";
 
+interface EvidenceWrite {
+  kind: "preflight" | "comparison";
+  isCurrent: () => boolean;
+  validate: () => Promise<void>;
+}
+
 export interface ActiveTaskContextValue {
   tasks: AgentTaskRecord[];
   activeTask: AgentTaskRecord | null;
   explicitTaskId?: string | null;
   setActiveTaskId: (id: string | null) => void;
   selectTask: (task: AgentTaskRecord) => void;
-  attachModelEvidence: (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison) => Promise<void>;
+  attachModelEvidence: (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison, write?: EvidenceWrite) => Promise<void>;
   compareSnapshotSelection: (sourceId: string, before: string, after: string) => Promise<void>;
   updateActiveTask: (patch: Partial<AgentTaskRecord>) => Promise<void>;
   dismissActiveTask: () => void;
@@ -226,17 +233,30 @@ export function ActiveTaskProvider({
     (
       seedTask: AgentTaskRecord,
       buildNext: (latest: AgentTaskRecord) => AgentTaskRecord,
+      evidence?: EvidenceWrite,
     ): Promise<void> => {
       const targetRepoKey = seedTask.repoKey;
-      const queueKey = `${targetRepoKey}:${seedTask.id}`;
+      const queueKey = JSON.stringify([targetRepoKey, seedTask.id]);
       const previous = taskQueueRef.current.get(queueKey) ?? Promise.resolve();
       const nextPromise = previous
         .catch(() => undefined)
         .then(async () => {
+          // Validation belongs after the queue wait, not at button-click time.
+          if (evidence) {
+            if (!evidence.isCurrent()) throw new Error("Task changed");
+            await evidence.validate();
+          }
           const latestList = await listAgentTasks(targetRepoKey);
-          const latest = latestList.find((item) => item.id === seedTask.id) ?? seedTask;
+          const matches = latestList.filter((item) => item.id === seedTask.id && item.repoKey === targetRepoKey);
+          const [latest] = matches;
+          if (matches.length !== 1 || !latest) {
+            if (evidence) throw new Error("The active task no longer exists.");
+            return;
+          }
+          const next = buildNext(latest);
+          if (next === latest) return;
           const updated: AgentTaskRecord = {
-            ...buildNext(latest),
+            ...next,
             id: latest.id,
             repoKey: latest.repoKey,
             updatedAt: new Date().toISOString(),
@@ -286,21 +306,31 @@ export function ActiveTaskProvider({
   );
 
   const attachModelEvidence = useCallback(
-    async (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison) => {
-      if (!activeTask) return;
+    async (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison, write?: EvidenceWrite) => {
+      if (!activeTask) throw new Error("No active task");
+      const stamp = comparison && await checkoutStamp(activeTask);
       await enqueueTaskMutation(activeTask, (latest) => {
-        const nextEvidence: AgentTaskEvidenceBundle = {
-          ...latest.attachedEvidence,
-          schemaComparison: comparison ?? null,
+        const binding = evidenceTaskBinding(latest);
+        if (write && (!write.isCurrent() || latest.stage === "done" || evidenceTaskSession(latest) !== evidenceTaskSession(activeTask))) throw new Error("Task changed");
+        const previous = latest.attachedEvidence;
+        const preflight = write?.kind === "preflight";
+        if (!preflight && !comparison && (write || previous?.schemaComparison)) throw new Error("Missing comparison");
+        const nextEvidence: AgentTaskEvidenceBundle = preflight ? {
+          ...previous,
+          modelPreflightMarkdown: markdown,
+          modelPreflightBinding: binding,
+        } : {
+          ...previous,
+          schemaComparison: comparison && { ...comparison, taskBinding: binding, checkoutStamp: stamp },
           modelMigrationMarkdown: markdown,
-          modelSummaryLabel: summaryLabel ?? latest.attachedEvidence?.modelSummaryLabel ?? null,
+          modelSummaryLabel: summaryLabel ?? null,
           modelAttachedAt: new Date().toISOString(),
         };
         return {
           ...latest,
           attachedEvidence: nextEvidence,
         };
-      });
+      }, write);
     },
     [activeTask, enqueueTaskMutation],
   );
@@ -312,7 +342,10 @@ export function ActiveTaskProvider({
       || (recorded.beforeId === before && recorded.afterId === after)) return;
     await enqueueTaskMutation(activeTask, (latest) => {
       const comparison = latest.attachedEvidence?.schemaComparison;
-      if (!comparison || comparison.sourceId !== sourceId
+      if (!comparison || comparison.taskBinding !== recorded.taskBinding
+        || latest.attachedEvidence?.modelAttachedAt !== activeTask.attachedEvidence?.modelAttachedAt
+        || comparison.beforeId !== recorded.beforeId || comparison.afterId !== recorded.afterId
+        || comparison.sourceId !== sourceId
         || (comparison.beforeId === before && comparison.afterId === after)) return latest;
       return { ...latest, attachedEvidence: {
         ...latest.attachedEvidence, schemaComparison: { ...comparison, selectionChanged: true },

@@ -35,6 +35,17 @@ it("guides the user to TLS when PostgreSQL rejects an unencrypted connection", (
   expect(result.getByRole("group", { name: "SSH status" })).toHaveTextContent("Connected");
   expect(result.getByRole("group", { name: "TLS status" })).toHaveTextContent("Not enabled");
 });
+it("offers a TLS retry for a new MySQL login without blaming metadata permissions", () => {
+  let retries = 0;
+  render(<ConnectionTestStatus form={{ ...form, databaseType: "mySql", sslMode: "disable" }}
+    state={{ status: "error", failure: { stage: "tls", code: "mysqlLoginRequiresTls", message: "Native fallback", sshConnected: true } }}
+    onRequireTls={() => { retries++; }} />);
+  const result = within(screen.getByRole("alert"));
+  expect(result.getByText("This MySQL login requires TLS")).toBeVisible();
+  expect(retries).toBe(0);
+  result.getByRole("button").click();
+  expect(retries).toBe(1);
+});
 it("keeps successful SSH visible when database authentication fails", () => {
   render(<ConnectionTestStatus form={form} state={{ status: "error", failure: { stage: "database", message: "Authentication rejected", sshConnected: true } }} />);
   expect(screen.getByRole("alert")).toHaveTextContent("SSHConnected");

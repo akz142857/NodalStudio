@@ -17,7 +17,7 @@ import { useCanvasSettings } from "./CanvasSettingsContext";
 import { SchemaObjectMenu } from "./SchemaObjectMenu";
 
 function TableNodeComponent({ id, data, selected, width, height, exportIndexesExpanded }: NodeProps<TableNodeType> & { exportIndexesExpanded?: boolean }) {
-  const { t: bt } = useI18n();
+  const { t: bt, locale } = useI18n();
   const settings = useCanvasSettings();
   const { spacePanMode, canvasLocked, rowConnectionActive, layoutEditingDisabled, overviewEnabled, exportRendering, exportReplica } = useCanvasInteraction();
   const canConnect = data.relationshipsEditable && !canvasLocked;
@@ -167,6 +167,7 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
       >
       {!exportReplica && !settings.fieldLevelEdges ? <><Port passive={passivePorts} nodeId={id} id="table-target-left" type="target" position={Position.Left} isConnectable={false} /><Port passive={passivePorts} nodeId={id} id="table-target-right" type="target" position={Position.Right} isConnectable={false} /><Port passive={passivePorts} nodeId={id} id="table-source-left" type="source" position={Position.Left} isConnectable={false} /><Port passive={passivePorts} nodeId={id} id="table-source-right" type="source" position={Position.Right} isConnectable={false} /></> : null}
       <header title={changeDescription}>
+        {tableChange && tableChange !== "deleted" && <b className="table-change-symbol" aria-hidden="true">{changeMarker(tableChange)}</b>}
         {settings.showSchema ? <span>{data.schema}</span> : null}
         <strong>{data.isCore ? "★ " : ""}{data.table.key.name}</strong>
         {data.layoutPinned ? <span className="table-pin-badge" title={bt("business.positionFixedUnlockToMoveOrResize")} aria-label={bt("business.tablePositionFixed")}>{bt("business.fixed")}</span> : null}
@@ -189,7 +190,9 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
           }} />}
         </div> : null}
       </header>
-      {compact ? <p className="table-overview-summary">{data.table.columns.length} {bt("business.fieldsZoomInForDetails")}{data.columnChanges ? bt("business.changed", { value0: Object.values(data.columnChanges).filter(Boolean).length }) : ""}</p> : null}
+      {compact ? <p className="table-overview-summary">
+        {tableChange && <strong className="table-overview-change">{changeMarker(tableChange)} {bt(`modelChanges.${tableChange}`)}</strong>}
+        {data.table.columns.length} {bt("business.fieldsZoomInForDetails")}{data.columnChanges ? bt("business.changed", { value0: Object.values(data.columnChanges).filter(Boolean).length }) : ""}</p> : null}
       {!compact && settings.showTableComments && data.table.comment ? (
         <p className="table-node-comment">{data.table.comment}</p>
       ) : null}
@@ -205,6 +208,7 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
               else columnRefs.current.delete(column.name);
             }}
             data-column-name={column.name}
+            data-column-focus={!exportRendering && data.focusedColumn === column.name || undefined}
             data-row-connectable={canConnect && !spacePanMode && !exportRendering || undefined}
             data-change={changeStatus}
             title={data.columnNotes?.[column.name] ?? (canConnect ? bt("business.dragThisFieldToAnotherFieldToCreateA") : undefined)}
@@ -227,7 +231,7 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
               {settings.showKeyBadges && column.generated ? <b title={bt("business.generatedColumn")}>GEN</b> : null}
               {settings.showKeyBadges && /(?:@deprecated|\bdeprecated\b)/i.test(column.comment ?? "") ? <b title={bt("business.deprecatedColumnMarker")}>DEP</b> : null}
               {column.name}
-              {changeStatus ? <em className="comparison-badge" data-change={changeStatus}>{changeMarker(changeStatus)} {changeStatus}</em> : null}
+              {changeStatus ? <em className="comparison-badge" data-change={changeStatus}>{changeMarker(changeStatus)} {locale === "zh-CN" ? bt(`modelChanges.${changeStatus}`) : changeStatus}</em> : null}
             </span>
             <span className="column-type">
               {settings.showColumnTypes ? column.formattedType : ""}

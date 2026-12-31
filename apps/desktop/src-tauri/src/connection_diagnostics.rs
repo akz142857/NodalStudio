@@ -36,6 +36,17 @@ impl std::fmt::Display for ConnectionFailure {
 pub fn database(error: &sqlx::Error) -> ConnectionFailure {
     use sqlx::Error;
     let (code, stage, message) = match error {
+        // A fresh MySQL 8 login can require a secure transport even when
+        // a previous connection to this account succeeded without TLS.
+        Error::Configuration(reason)
+            if reason.to_string().starts_with("RSA auth backend disabled;") =>
+        {
+            (
+                "mysqlLoginRequiresTls",
+                "tls",
+                "This MySQL login requires TLS. Choose Require or Verify full and test again.",
+            )
+        }
         Error::Tls(_) => (
             "tlsHandshake",
             "tls",
@@ -113,6 +124,19 @@ pub fn mysql(error: mysql_adapter::MySqlAdapterError) -> ConnectionFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mysql_full_auth_reports_a_tls_action_without_exposing_driver_details() {
+        let failure = database(&sqlx::Error::Configuration(
+            "RSA auth backend disabled; internal driver details".into(),
+        ));
+        assert_eq!(failure.stage, "tls");
+        assert_eq!(failure.code, Some("mysqlLoginRequiresTls"));
+        assert!(!failure.message.contains("internal"));
+        assert_eq!(
+            database(&sqlx::Error::Configuration("unrelated option".into())).code,
+            Some("identityUnavailable")
+        );
+    }
     #[test]
     fn identifies_tls_without_exposing_driver_secrets() {
         let failure = database(&sqlx::Error::Tls(

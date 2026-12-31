@@ -163,6 +163,11 @@ export interface GitHubExternalRef {
 
 /** Identities of the two captured snapshots and the task checkout at attachment time. */
 export interface TaskSchemaComparison {
+  // Missing on legacy records. Local inspection remains available, but sharing
+  // requires a fresh attachment with its original evidence and task identity.
+  origin?: { kind: "history" } | { kind: "review"; revision: string; roundId: string; completed: boolean };
+  taskBinding?: string;
+  checkoutStamp?: string;
   selectionChanged?: boolean;
   sourceId: string;
   beforeId: string;
@@ -176,6 +181,9 @@ export interface TaskSchemaComparison {
 export interface AgentTaskEvidenceBundle {
   schemaComparison?: TaskSchemaComparison | null;
   modelMigrationMarkdown?: string | null;
+  /** An independent single-snapshot check cannot replace the migration pair. */
+  modelPreflightMarkdown?: string | null;
+  modelPreflightBinding?: string;
   modelSummaryLabel?: string | null;
   modelAttachedAt?: string | null;
   testSummary?: string | null;

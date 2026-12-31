@@ -1939,16 +1939,22 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       expect(await screen.findByRole("alert")).toHaveTextContent("Storage unavailable");
       expect(navigation.getByRole("button", { name: inactive.name })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Confirm delete view" }));
-      await waitFor(() => expect(deleteReporting).not.toBeInTheDocument());
+      const fullModel = navigation.getByRole("button", { name: "Full model" });
+      await waitFor(() => {
+        expect(deleteReporting).not.toBeInTheDocument();
+        expect(fullModel).toHaveFocus();
+      });
       expect(remove).toHaveBeenNthCalledWith(2, reportSnapshot.sourceId, inactive.id, reportSnapshot.id);
       expect(screen.getByTestId("canvas-view")).toHaveTextContent(view.name);
       expect(localStorage.getItem(preference)).toBe(view.id);
 
       fireEvent.click(navigation.getByRole("button", { name: "Delete model view Fulfillment" }));
       fireEvent.click(screen.getByRole("button", { name: "Confirm delete view" }));
-      const fullModel = navigation.getByRole("button", { name: "Full model" });
-      await waitFor(() => expect(fullModel).toHaveAttribute("aria-current", "page"));
-      expect(fullModel).toHaveFocus();
+      // Selection changes during the commit. The dialog restores focus in effect cleanup.
+      await waitFor(() => {
+        expect(fullModel).toHaveAttribute("aria-current", "page");
+        expect(fullModel).toHaveFocus();
+      });
       expect(screen.getByTestId("canvas-view")).toHaveTextContent("Full model");
       expect(localStorage.getItem(preference)).toBeNull();
       expect(remove).toHaveBeenNthCalledWith(3, reportSnapshot.sourceId, view.id, reportSnapshot.id);

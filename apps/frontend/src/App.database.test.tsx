@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { defaultEffectiveSettings, getPlatform, type DataSourceProfile } from "./platform";
@@ -18,7 +18,15 @@ const profile = {
   createdAt: saved.capturedAt, updatedAt: saved.capturedAt,
 } as DataSourceProfile;
 
-function mount(connected = false) {
+vi.mock("./components/agents/AgentsWorkspace", () => ({
+  AgentsWorkspace: ({ onLocateTable }: {
+    onLocateTable: (ref: { schema: string; name: string }, target: typeof saved) => void;
+  }) => <button onClick={() => onLocateTable({ schema: "public", name: "orders" }, structuredClone(saved))}>
+    Locate bound table
+  </button>,
+}));
+
+function mount(connected = false, autoConnect = true) {
   const platform = getPlatform();
   localStorage.setItem("nodalstudio:last-workspace-mode", "database");
   vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Database test", version: "test" });
@@ -31,7 +39,7 @@ function mount(connected = false) {
     settings.app.general.reopenLastWorkspace = true;
     settings.app.general.startPage = "lastDataSource";
     if (settings.source) {
-      settings.source.refresh.autoConnect = true;
+      settings.source.refresh.autoConnect = autoConnect;
       settings.source.refresh.intervalSeconds = 0;
     }
     return Promise.resolve(settings);
@@ -39,7 +47,7 @@ function mount(connected = false) {
   vi.spyOn(platform, "listDataSources").mockResolvedValue(connected ? [profile] : []);
   vi.spyOn(platform, "getSemantics").mockResolvedValue(reportSemantics);
   vi.spyOn(platform, "listRecentSnapshotIds").mockResolvedValue([saved.id, older.id]);
-  vi.spyOn(platform, "getSnapshot").mockImplementation((id) => Promise.resolve(id === older.id ? older : saved));
+  const read = vi.spyOn(platform, "getSnapshot").mockImplementation((id) => Promise.resolve(id === older.id ? older : saved));
   vi.spyOn(platform, "listSnapshots").mockResolvedValue([saved, older].map(({ id, sourceId, fingerprint, capturedAt }) => ({
     id, sourceId, fingerprint, capturedAt, schemaCount: 2, tableCount: 3, databaseName: saved.database.name,
   })));
@@ -47,7 +55,7 @@ function mount(connected = false) {
   const query = vi.spyOn(platform, "executeReadonlyQuery");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
-  return { capture, query };
+  return { capture, query, read };
 }
 
 describe("Database workspace entry and history", { timeout: 20_000 }, () => {
@@ -67,6 +75,55 @@ describe("Database workspace entry and history", { timeout: 20_000 }, () => {
       expect(screen.queryByRole("textbox", { name: "Host" })).toBeNull();
     }
     expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("keeps Model and Database connection requests independent across cancellation", async () => {
+    const { capture } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Open SQLite…" }));
+    expect(await screen.findByRole("combobox", { name: "Database engine" })).toHaveValue("sqlite");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Connect database" }));
+    expect(await screen.findByRole("combobox", { name: "Database engine" })).toHaveValue("postgreSql");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    expect(screen.queryByRole("combobox", { name: "Database engine" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Open SQLite…" }));
+    expect(await screen.findByRole("combobox", { name: "Database engine" })).toHaveValue("sqlite");
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it("keeps a locally restored source paused when an agent locates a separately loaded copy", async () => {
+    const { capture, query } = mount(true, false);
+    await screen.findByRole("button", { name: "Connect and refresh" });
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Locate bound table" }));
+    expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Connect and refresh" })).toBeEnabled();
+    expect(capture).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("ignores a late return to the latest schema after leaving the database workspace", async () => {
+    const { read } = mount(true);
+    await screen.findAllByRole("button", { name: "New SQL" });
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open schema history" }));
+    fireEvent.click(await screen.findByRole("button", { name: /older-sc/ }));
+    await screen.findByRole("button", { name: "Return to latest model" });
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    let finish!: (value: typeof saved) => void;
+    const pending = new Promise<typeof saved>(resolve => { finish = resolve; });
+    read.mockClear().mockReturnValueOnce(pending);
+    fireEvent.click(screen.getByRole("button", { name: "Return to latest schema" }));
+    await waitFor(() => expect(read).toHaveBeenCalledWith(saved.id));
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    await act(async () => { finish(saved); await pending; });
+    expect(screen.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    expect(screen.getByRole("button", { name: "Return to latest schema" })).toBeVisible();
   });
 
   it("keeps an existing SQL tab paused on a historical schema until explicitly returning to the latest schema", async () => {

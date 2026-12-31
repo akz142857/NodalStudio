@@ -160,20 +160,21 @@ pub(crate) async fn import_git_workspace(
     }
     let existing_relationships = state
         .store
-        .list_logical_relationships(input.source_id)
+        .list_versioned_logical_relationships(input.source_id)
         .await
         .map_err(safe_store_error)?;
     let mut imported_logical_relationships = 0;
     for document in &workspace.relationships {
         let key = logical_relationship_key(&document.from, &document.to);
-        let existing_id = existing_relationships
+        let existing = existing_relationships
             .iter()
-            .find(|relationship| relationship.relationship_key() == key)
-            .map(|relationship| relationship.id);
+            .find(|row| row.relationship.relationship_key() == key);
         persist_logical_relationship(
             SaveLogicalRelationshipInput {
-                id: existing_id,
+                id: existing.map(|row| row.relationship.id),
+                expected_version: existing.map(|row| row.edit_version),
                 source_id: input.source_id,
+                snapshot_id: snapshot.id,
                 name: document.name.clone(),
                 source: document.from.clone(),
                 target: document.to.clone(),

@@ -55,7 +55,7 @@ export function ActiveTaskBar() {
   const taskTitle = activeTask.title.startsWith(titlePrefix)
     ? activeTask.title.slice(titlePrefix.length).trimStart()
     : activeTask.title;
-  const hasModelEvidence = Boolean(activeTask.attachedEvidence?.modelMigrationMarkdown);
+  const hasModelEvidence = Boolean(activeTask.attachedEvidence?.modelMigrationMarkdown || activeTask.attachedEvidence?.modelPreflightMarkdown);
   const showDraftPr = ref.kind === "issue" && !ref.linkedPrNumber;
   const showReviewSummary = ref.kind === "pr";
   const showCleanWorktree = Boolean(canCleanWorktree && activeTask.deviceWorktreePath);

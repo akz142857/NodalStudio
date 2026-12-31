@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { diagramAfter, diagramBefore, diagramChangeSet } from "../test/diagram-comparison-fixture";
+import { reportSemantics, reportSnapshot } from "../test/schema-report-fixture";
+import { modelTableKey } from "./model-table-changes";
 import type { DatabaseSnapshot, LogicalRelationship, TableDefinition } from "../platform";
 import { buildSchemaGraph, estimatedTableNodeHeight, orientFieldEdges } from "./schema-graph";
 
@@ -16,6 +19,26 @@ function table(name: string): TableDefinition {
 }
 
 describe("buildSchemaGraph", () => {
+  it("limits change neighbors to visible, established edges and saved-view members", () => {
+    const key = reportSnapshot.schemas[0].tables[1].key;
+    const changeNeighborhood = { liveChanges: new Map([[modelTableKey(key), { key, status: "modified" as const, operations: [] }]]) };
+    const options = { changeNeighborhood, logicalRelationships: reportSemantics.logicalRelationships };
+    const ids = (overrides: Partial<Parameters<typeof buildSchemaGraph>[1]>) =>
+      buildSchemaGraph(reportSnapshot, { ...options, ...overrides }).nodes.map(({ id }) => id);
+    expect(ids({})).toEqual(["public.customers", "public.orders", "archive.orders"]);
+    expect(ids({ includePhysicalRelationships: false })).toEqual(["public.orders", "archive.orders"]);
+    expect(ids({ includeLogicalRelationships: false })).toEqual(["public.customers", "public.orders"]);
+    expect(ids({ rootNodeIds: ["public.orders"], relationshipDepth: 0 })).toEqual(["public.orders"]);
+    expect(ids({ query: "archive" })).toEqual([]);
+  });
+
+  it("includes removed tables and before-side foreign keys in the comparison neighborhood", () => {
+    const graph = buildSchemaGraph(diagramAfter, { changeSet: diagramChangeSet, beforeSnapshot: diagramBefore, changeNeighborhood: {} });
+    expect(graph.nodes.find(({ id }) => id === "public.audit")?.data.changeStatus).toBe("deleted");
+    expect(graph.nodes.some(({ id }) => id === "public.users")).toBe(true);
+    expect(graph.edges.some(({ source, target }) => source === "public.orders" && target === "public.users")).toBe(true);
+  });
+
   it("merges logical relationships separately from physical constraints", () => {
     const users = table("users");
     const orders = table("orders");

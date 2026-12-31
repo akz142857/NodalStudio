@@ -14,7 +14,7 @@ export function snapshotDate(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-function tableForChild(snapshot: DatabaseSnapshot, key: ObjectKey): TableDefinition | undefined {
+export function tableForChild(snapshot: DatabaseSnapshot, key: ObjectKey): TableDefinition | undefined {
   // Child keys use the qualified table as their schema. Match the whole key:
   // splitting on a dot breaks database identifiers that themselves contain dots.
   const matches = snapshot.schemas.flatMap((schema) => schema.tables)
@@ -37,11 +37,14 @@ export function operationProperties(
   if (operation.operationType === "alterDependencies") {
     return { dependencies: snapshot.schemas.flatMap(s => s.dependencies ?? []).filter(d => d.source.kind === key.kind && d.source.schema === key.schema && d.source.name === key.name).map(d => d.target) };
   }
-  if (["table", "view", "enum", "function", "procedure", "trigger", "event"].includes(key.kind)) {
+  if (["table", "view", "enum", "sequence", "customType", "extension", "function", "procedure", "trigger", "event"].includes(key.kind)) {
     const objects = snapshot.schemas.flatMap((schema) => {
       if (key.kind === "table") return schema.tables.map(flattenKey);
       if (key.kind === "view") return schema.views.map(flattenKey);
       if (key.kind === "enum") return schema.enums.map(flattenKey);
+      if (key.kind === "sequence") return (schema.sequences ?? []).map(flattenKey);
+      if (key.kind === "customType") return (schema.customTypes ?? []).map(flattenKey);
+      if (key.kind === "extension") return (schema.extensions ?? []).map(flattenKey);
       return (schema.programs ?? []).filter(p => p.key.kind === key.kind).map(flattenKey);
     });
     return objects.find((object) => object.schema === key.schema && object.name === key.name);

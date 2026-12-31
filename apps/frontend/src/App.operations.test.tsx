@@ -101,6 +101,29 @@ describe("App snapshot operation feedback", () => {
     expect(screen.queryByRole("menu", { name: "Structure tools" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Structure preflight" })).toBeVisible();
   });
+  it("locates an exact review column and restores the filtered queue and its note on return", async () => {
+    const table = reportSnapshot.schemas[0].tables[1];
+    const object = { kind: "column" as const, schema: table.key.schema + "." + table.key.name, name: "total" };
+    const review = { ...reviewFor(reportSnapshot, 1), impactCount: 0, structureCount: 1 };
+    vi.spyOn(getPlatform(), "getChangeReview").mockImplementation((_, request) => Promise.resolve({
+      ...review, items: request?.view !== "structure" ? [] : [{
+        key: "new-total", kind: "structure", title: "public.orders.total", object, reason: "addColumn", operationType: "addColumn",
+        risk: "medium", before: null, after: { name: "total" }, evidence: "e1", status: "open", note: "", actions: ["seen", "defer"],
+      }],
+    }));
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
+    await screen.findByRole("heading", { name: "public.orders.total" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Find an item" }), { target: { value: "orders" } });
+    const reason = "Reason for deferral, archival or accepted limitation";
+    fireEvent.change(await screen.findByLabelText(reason), { target: { value: "Check the billing job" } });
+    fireEvent.click(screen.getByRole("button", { name: "Locate in model" }));
+    expect(await screen.findByTestId("selected-table")).toHaveTextContent("orders");
+    fireEvent.click(screen.getByRole("button", { name: "Back to review" }));
+    expect(screen.getByRole("textbox", { name: "Find an item" })).toHaveValue("orders");
+    expect(screen.getByLabelText(reason)).toHaveValue("Check the billing job");
+  });
+
   it("offers direct review after a manual schema change and scopes pending counts to the current source", async () => {
     const updated = { ...reportSnapshot, id: "updated-model" };
     const platform = getPlatform();

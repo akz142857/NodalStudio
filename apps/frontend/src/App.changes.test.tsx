@@ -200,6 +200,9 @@ describe("App schema changes", () => {
     await act(() => Promise.resolve(finish(semantics)));
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "non-matching-filter" } });
     chooseStructureTool("Export structure document…");
+    expect(save).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toHaveTextContent("filters and saved views");
+    fireEvent.click(screen.getByRole("button", { name: "Export full snapshot" }));
     await waitFor(() => expect(save).toHaveBeenCalledOnce());
     const input = save.mock.calls[0][0];
     expect(input.html).toContain("public.orders");

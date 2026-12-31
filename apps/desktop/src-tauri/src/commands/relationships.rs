@@ -2,6 +2,7 @@
 
 #[allow(clippy::wildcard_imports)]
 use crate::*;
+use snapshot_store::relationship_batches::VersionedLogicalRelationship;
 
 #[tauri::command]
 pub(crate) async fn validate_logical_relationship(
@@ -15,14 +16,14 @@ pub(crate) async fn validate_logical_relationship(
 pub(crate) async fn list_logical_relationships(
     input: SourceInput,
     state: State<'_, AppState>,
-) -> Result<Vec<LogicalRelationship>, String> {
+) -> Result<Vec<VersionedLogicalRelationship>, String> {
     validated_logical_relationships(&state.store, input.source_id).await
 }
 
 pub(crate) async fn validated_logical_relationships(
     store: &LocalSnapshotStore,
     source_id: Uuid,
-) -> Result<Vec<LogicalRelationship>, String> {
+) -> Result<Vec<VersionedLogicalRelationship>, String> {
     let snapshot = store
         .latest_snapshot(source_id)
         .await
@@ -34,19 +35,22 @@ pub(crate) async fn validate_logical_relationships_for_snapshot(
     store: &LocalSnapshotStore,
     source_id: Uuid,
     snapshot: Option<&DatabaseSnapshot>,
-) -> Result<Vec<LogicalRelationship>, String> {
+) -> Result<Vec<VersionedLogicalRelationship>, String> {
     let mut relationships = store
-        .list_logical_relationships(source_id)
+        .list_versioned_logical_relationships(source_id)
         .await
         .map_err(safe_store_error)?;
     if let Some(snapshot) = snapshot {
-        let all = relationships.clone();
-        for relationship in &mut relationships {
+        let all: Vec<_> = relationships
+            .iter()
+            .map(|row| row.relationship.clone())
+            .collect();
+        for row in &mut relationships {
+            let relationship = &row.relationship;
             if relationship.status == LogicalRelationshipStatus::Disabled {
                 continue;
             }
-            let previous = relationship.status;
-            relationship.status = validate_relationship_against_snapshot(
+            let status = validate_relationship_against_snapshot(
                 snapshot,
                 &all,
                 &relationship.source,
@@ -54,11 +58,14 @@ pub(crate) async fn validate_logical_relationships_for_snapshot(
                 Some(relationship.id),
             )
             .status;
-            if relationship.status != previous {
-                store
-                    .save_logical_relationship(relationship)
+            if status != relationship.status {
+                let mut updated = relationship.clone();
+                updated.status = status;
+                row.edit_version = store
+                    .save_current_logical_relationship(snapshot.id, &updated, Some(row), None)
                     .await
                     .map_err(safe_store_error)?;
+                row.relationship = updated;
             }
         }
     }
@@ -69,7 +76,7 @@ pub(crate) async fn validate_logical_relationships_for_snapshot(
 pub(crate) async fn persist_logical_relationship(
     input: SaveLogicalRelationshipInput,
     state: &AppState,
-) -> Result<LogicalRelationship, String> {
+) -> Result<VersionedLogicalRelationship, String> {
     let mut source = input.source;
     let mut target = input.target;
     source.canonicalize();
@@ -112,16 +119,19 @@ pub(crate) async fn persist_logical_relationship(
     let previous = if let Some(id) = input.id {
         state
             .store
-            .list_logical_relationships(input.source_id)
+            .list_versioned_logical_relationships(input.source_id)
             .await
             .map_err(safe_store_error)?
             .into_iter()
-            .find(|relationship| relationship.id == id)
+            .find(|row| row.relationship.id == id)
     } else {
         None
     };
     if input.id.is_some() && previous.is_none() {
         return Err("The selected logical relationship no longer exists.".into());
+    }
+    if previous.as_ref().map(|row| row.edit_version) != input.expected_version {
+        return Err("This relationship changed. Reload it before saving.".into());
     }
     if input.name.trim().is_empty() {
         return Err("A logical relationship requires a name.".into());
@@ -142,40 +152,50 @@ pub(crate) async fn persist_logical_relationship(
         origin: input.origin.unwrap_or_else(|| {
             previous
                 .as_ref()
-                .map_or(LogicalRelationshipOrigin::Manual, |value| value.origin)
+                .map_or(LogicalRelationshipOrigin::Manual, |row| {
+                    row.relationship.origin
+                })
         }),
         note: input.note,
         evidence: input.evidence,
-        created_at: previous.as_ref().map_or(now, |value| value.created_at),
+        created_at: previous
+            .as_ref()
+            .map_or(now, |row| row.relationship.created_at),
         updated_at: now,
     };
     relationship.canonicalize();
-    state
-        .store
-        .save_logical_relationship(&relationship)
-        .await
-        .map_err(safe_store_error)?;
-    enqueue_sync_event(
-        &state.store,
+    let event = sync_event(
         relationship.source_id,
         "logical_relationship.save",
         &format!(
-            "{}:{}",
+            "{}:from:{}",
             relationship.id,
-            relationship.updated_at.timestamp_millis()
+            input.expected_version.unwrap_or(0)
         ),
         serde_json::to_value(&relationship)
             .map_err(|_| "Unable to record the relationship event.".to_owned())?,
-    )
-    .await?;
-    Ok(relationship)
+    );
+    let edit_version = state
+        .store
+        .save_current_logical_relationship(
+            input.snapshot_id,
+            &relationship,
+            previous.as_ref(),
+            Some(&event),
+        )
+        .await
+        .map_err(safe_store_error)?;
+    Ok(VersionedLogicalRelationship {
+        relationship,
+        edit_version,
+    })
 }
 
 #[tauri::command]
 pub(crate) async fn create_logical_relationship(
     input: SaveLogicalRelationshipInput,
     state: State<'_, AppState>,
-) -> Result<LogicalRelationship, String> {
+) -> Result<VersionedLogicalRelationship, String> {
     if input.id.is_some() {
         return Err("New logical relationships must not provide an id.".into());
     }
@@ -186,7 +206,7 @@ pub(crate) async fn create_logical_relationship(
 pub(crate) async fn update_logical_relationship(
     input: SaveLogicalRelationshipInput,
     state: State<'_, AppState>,
-) -> Result<LogicalRelationship, String> {
+) -> Result<VersionedLogicalRelationship, String> {
     if input.id.is_none() {
         return Err("Choose a logical relationship to update.".into());
     }
@@ -198,26 +218,23 @@ pub(crate) async fn delete_logical_relationship(
     input: DeleteLogicalRelationshipInput,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    let deleted = state
+    let event = sync_event(
+        input.source_id,
+        "logical_relationship.delete",
+        &format!("{}:from:{}", input.relationship_id, input.expected_version),
+        serde_json::json!({ "relationshipId": input.relationship_id }),
+    );
+    state
         .store
-        .delete_logical_relationship(input.source_id, input.relationship_id)
-        .await
-        .map_err(safe_store_error)?;
-    if deleted {
-        enqueue_sync_event(
-            &state.store,
+        .delete_logical_relationship(
             input.source_id,
-            "logical_relationship.delete",
-            &format!(
-                "{}:{}",
-                input.relationship_id,
-                Utc::now().timestamp_millis()
-            ),
-            serde_json::json!({ "relationshipId": input.relationship_id }),
+            input.relationship_id,
+            input.snapshot_id,
+            input.expected_version,
+            &event,
         )
-        .await?;
-    }
-    Ok(deleted)
+        .await
+        .map_err(safe_store_error)
 }
 
 #[tauri::command]
@@ -238,7 +255,7 @@ pub(crate) async fn ignore_relationship_inference(
     };
     state
         .store
-        .save_ignored_relationship_inference(&ignored)
+        .save_ignored_relationship_inference(&ignored, input.snapshot_id)
         .await
         .map_err(safe_store_error)?;
     // Inference visibility belongs to this source's local preferences and
@@ -257,7 +274,7 @@ pub(crate) async fn restore_relationship_inference(
     }
     state
         .store
-        .restore_relationship_inference(input.source_id, key)
+        .restore_relationship_inference(input.source_id, key, input.snapshot_id)
         .await
         .map_err(safe_store_error)
 }
@@ -282,19 +299,33 @@ pub(crate) async fn enqueue_sync_event(
     payload: serde_json::Value,
 ) -> Result<(), String> {
     store
-        .enqueue_sync(&SyncQueueItem {
-            id: Uuid::new_v4(),
+        .enqueue_sync(&sync_event(
             source_id,
-            event_kind: event_kind.to_owned(),
-            idempotency_key: format!("{source_id}:{event_kind}:{idempotency_suffix}"),
+            event_kind,
+            idempotency_suffix,
             payload,
-            base_version: 0,
-            attempts: 0,
-            state: "pending".into(),
-            created_at: Utc::now().to_rfc3339(),
-        })
+        ))
         .await
         .map_err(safe_store_error)
+}
+
+fn sync_event(
+    source_id: Uuid,
+    event_kind: &str,
+    idempotency_suffix: &str,
+    payload: serde_json::Value,
+) -> SyncQueueItem {
+    SyncQueueItem {
+        id: Uuid::new_v4(),
+        source_id,
+        event_kind: event_kind.to_owned(),
+        idempotency_key: format!("{source_id}:{event_kind}:{idempotency_suffix}"),
+        payload,
+        base_version: 0,
+        attempts: 0,
+        state: "pending".into(),
+        created_at: Utc::now().to_rfc3339(),
+    }
 }
 
 // These legacy entries have no evidence-bound note preview. Never reuse team text here.

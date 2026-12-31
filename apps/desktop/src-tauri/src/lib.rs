@@ -657,7 +657,9 @@ struct SaveLayoutInput {
 #[serde(rename_all = "camelCase")]
 struct SaveLogicalRelationshipInput {
     id: Option<Uuid>,
+    expected_version: Option<i64>,
     source_id: Uuid,
+    snapshot_id: Uuid,
     name: String,
     source: RelationshipEndpoint,
     target: RelationshipEndpoint,
@@ -676,7 +678,9 @@ struct SaveLogicalRelationshipInput {
 #[serde(rename_all = "camelCase")]
 struct DeleteLogicalRelationshipInput {
     source_id: Uuid,
+    snapshot_id: Uuid,
     relationship_id: Uuid,
+    expected_version: i64,
 }
 
 #[derive(Deserialize)]
@@ -706,6 +710,7 @@ struct RelationshipValidation {
 #[serde(rename_all = "camelCase")]
 struct IgnoreRelationshipInferenceInput {
     source_id: Uuid,
+    snapshot_id: Uuid,
     relationship_key: String,
 }
 
@@ -864,7 +869,7 @@ struct SemanticBundle {
     domain_groups: Vec<DomainGroup>,
     saved_views: Vec<SavedView>,
     layout: Option<CanvasLayout>,
-    logical_relationships: Vec<LogicalRelationship>,
+    logical_relationships: Vec<snapshot_store::relationship_batches::VersionedLogicalRelationship>,
     ignored_relationship_inferences: Vec<IgnoredRelationshipInference>,
 }
 

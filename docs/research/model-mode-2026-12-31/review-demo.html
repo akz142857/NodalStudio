@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>模型变更复核 · 交互提案 | Nodal Studio</title>
+<style>
+:root{font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color-scheme:light dark;--ink:#14233b;--sub:#58687c;--rule:#dce2eb;--paper:white;--tint:#f6f8fc;--active:#eaf2ff;--brand:#075fc8;--red:#af2c3d;--rose:#fff0f1;--amber:#85500b;--sand:#fff6de;--green:#116947;--mint:#e8f7ef;--blue:#0761cf}
+@media(prefers-color-scheme:dark){:root{--ink:#f0f3f8;--sub:#b0bed2;--rule:#353f4e;--paper:#191e25;--tint:#13171d;--active:#1d3658;--brand:#89bcff;--red:#ffabb0;--rose:#44262e;--amber:#ffcd84;--sand:#42301a;--green:#7fdec2;--mint:#183c33}}
+*{box-sizing:border-box}body{margin:0;background:var(--tint);color:var(--ink)}[hidden]{display:none!important}
+button,select,textarea{font:inherit;font-size:13px;font-weight:500;color:inherit;background:var(--paper);border:1px solid var(--rule);border-radius:7px;padding:7px 12px}
+button,select{cursor:pointer}button:disabled{opacity:.48;cursor:default}button:not(:disabled):hover,select:hover{background:var(--active);border-color:var(--brand)}
+:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+.primary,.primary:not(:disabled):hover{color:white;background:var(--blue);border-color:var(--blue)}
+.primary:not(:disabled):hover{filter:brightness(1.1)}
+h1,h2,h3,p{margin:0}h1{font-size:22px;line-height:1.3;letter-spacing:-.5px}h2{font-size:20px;letter-spacing:-.3px}
+h3{font-size:14px}p{color:var(--sub)}small, .small{color:var(--sub);font-size:12px}code,pre,.mono{font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+.row,.brand,.tools,nav,header,footer,.progress,.pair,.optiontop{display:flex;align-items:center;gap:10px}.row,header,footer,nav,.optiontop{justify-content:space-between}
+nav,header,.tools,footer{flex-wrap:wrap}nav{padding:12px max(3.8vw,20px);background:var(--paper);border-bottom:1px solid var(--rule)}
+.brand{font-weight:650;letter-spacing:.1px}.brand span{font-size:12px;color:var(--sub);font-weight:500;border-left:1px solid var(--rule);padding-left:12px}
+.brand svg{color:var(--brand);flex:none}.tools label{color:var(--sub);font-size:12px}.tools select{color:var(--ink);margin-left:6px}
+main{margin:0 auto;width:min(92.4%,1230px)}header{padding:25px 0 21px}header p{margin-top:7px;font-size:13px}
+.progress{min-width:162px;align-items:flex-start;flex-direction:column;gap:6px}.progress .row{width:100%;font-size:13px}.bar{width:100%;height:5px;background:var(--rule);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;background:var(--blue)}
+.workspace{background:var(--paper);border:1px solid var(--rule);border-radius:13px;overflow:hidden;box-shadow:0 4px 10px #16294905}
+.summary{padding:14px 20px;border-bottom:1px solid var(--rule);flex-wrap:wrap;gap:12px}
+.summary b{margin-right:6px;font-size:15px}.pill{display:inline-block;font-size:12px;line-height:1.7;border-radius:5px;padding:1px 7px;font-weight:600;white-space:nowrap;color:var(--sub);background:var(--tint)}
+.h{color:var(--red);background:var(--rose)}.m{color:var(--amber);background:var(--sand)}.l{color:var(--green);background:var(--mint)}
+.panes{display:grid;grid-template-columns:minmax(306px,31%) 1fr;min-height:410px}
+aside{background:var(--tint);border-right:1px solid var(--rule);min-width:0}.filters{display:flex;gap:3px;padding:10px 14px;border-bottom:1px solid var(--rule)}
+.filters button{border-color:transparent;flex:1;background:none;padding:5px 2px;font-size:12px;white-space:nowrap}
+.filters [aria-pressed=true]{background:var(--paper);box-shadow:0 1px 2px #1323380c;border-color:var(--rule);color:var(--brand);font-weight:600}
+#list{max-height:clamp(400px,56vh,600px);overflow:auto;padding:6px}
+#list button{display:block;width:100%;text-align:left;background:transparent;border-color:transparent;border-radius:8px;padding:10px 12px;position:relative;margin:2px 0}
+#list button:hover{background:var(--active)}#list [aria-current=true]{background:var(--active);border-color:var(--brand)}
+#list code{display:block;font-size:12px;margin-top:5px;color:var(--sub)}
+#list b{margin-left:8px}#list p{padding:18px}
+article{min-width:0;padding:clamp(18px,2.2vw,32px);display:flex;flex-direction:column;justify-content:space-between;gap:20px}
+article h2{margin:8px 0 5px;overflow-wrap:anywhere}article .mono{color:var(--sub)}
+.pair{align-items:stretch;gap:0;border:1px solid var(--rule);border-radius:9px;margin:20px 0;overflow:hidden}
+.pair div{flex:1;min-width:0;padding:14px 16px}.pair div+div{border-left:1px solid var(--rule);background:var(--tint)}
+.pair code{display:block;margin-top:7px;font-size:14px;font-weight:600}.hint{color:var(--ink);margin-top:6px}
+#related{font-size:13px;background:none;padding:0;color:var(--brand);border:0;margin-top:10px}
+.note{display:grid;gap:6px;font-size:13px;font-weight:600}.note textarea{display:block;resize:vertical;width:100%;font-weight:400;min-height:65px}
+article footer{margin-top:12px}.legend{padding:14px 0 24px;font-size:12px;color:var(--sub)}
+#blank{text-align:center;padding:74px 18px}#blank p{max-width:510px;margin:12px auto 20px}
+dialog{width:min(570px,94vw);max-height:94vh;color:inherit;background:var(--paper);border:1px solid var(--rule);border-radius:12px;padding:20px}
+dialog::backdrop{background:#07132888}dialog h2{font-size:17px}dialog pre{white-space:pre-wrap;padding:14px 15px;margin:15px 0;border-radius:8px;background:var(--tint)}dialog img{display:block;max-width:100%;max-height:75vh;margin:12px auto 0;border:1px solid var(--rule)}dialog.wide{width:min(1270px,94vw)}#caption{margin:10px 0 0;font-size:13px}#back{display:none}
+@media(max-height:700px){header{padding:12px 0}.summary{padding:8px 14px}article{padding:16px;gap:12px}.pair{margin:10px 0}.pair div{padding:8px 12px}#list{max-height:370px}.note textarea{min-height:48px}nav{padding-top:8px;padding-bottom:8px}}
+@media(max-width:790px){nav{padding:12px 14px}.tools{gap:6px}.tools button,.tools select{padding:6px 8px}main{width:calc(100% - 24px)}header{padding:16px 0}.progress{width:100%}.summary{padding:12px}.panes{display:block}aside{border:0}#list{max-height:none}article{display:none}#back{display:block;align-self:start}.focus article{display:flex}.focus aside{display:none}.pair{flex-direction:column}.pair div+div{border-left:0;border-top:1px solid var(--rule)}.legend{align-items:start;flex-direction:column}.brand span{font-size:11px}}
+</style>
+</head>
+<body>
+<nav aria-label="设计说明">
+ <div class="brand"><svg viewBox="0 0 28 28" aria-hidden="true" width="27" height="27" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="10" height="8" rx="2"/><path d="M7 11v8a2 2 0 0 0 2 2h7M21 17V9a2 2 0 0 0-2-2h-7"/><rect x="16" y="17" width="10" height="8" rx="2"/></svg>Nodal Studio <span>模型模式 · 交互提案</span></div>
+ <div class="tools"><label>模拟情景<select id="scenario"><option value="ok">已比较 · 8 项变化</option><option value="no">未建立起点</option><option value="failed">比较失败</option><option value="partial">覆盖不完整</option><option value="empty">有效比较 · 0 项变化</option></select></label><button id="before">对照现有界面</button><button id="reset">重置演示</button></div>
+</nav>
+<main>
+<header><div><h1>变更复核</h1><p>Store · Dev　/　<code>store_demo</code>　·　PostgreSQL 17</p></div>
+<div class="tools"><div class="progress" aria-live="polite"><div class="row"><b id="count"></b><small id="remain"></small></div><div class="bar"><i id="bar"></i></div></div><button id="preview">预览 PR 证据</button><button id="closeRound" class="primary">完成本轮</button></div></header>
+<section class="workspace">
+ <div class="summary row"><div class="tools" id="totals"></div><div class="small" id="scope"></div></div>
+ <div class="panes" id="panes">
+  <aside aria-label="复核队列"><div class="filters"><button data-filter="all">全部</button><button data-filter="high">高风险</button><button data-filter="todo">未完成</button><button data-filter="later">已暂缓</button></div><div id="list"></div></aside>
+  <article id="detail">
+   <button id="back">← 返回变更列表</button>
+   <div>
+   <div class="tools"><span id="risk" class="pill"></span><span id="status" class="small"></span></div>
+   <h2 id="action"></h2><div id="key" class="mono"></div>
+   <div class="pair"><div><small>起点　10 月 12 日</small><code id="old"></code></div><div><small>目标　10 月 13 日</small><code id="new"></code></div></div>
+   <h3>需要核对什么</h3><p class="hint" id="hint"></p><button id="related"></button>
+   </div>
+   <div><label class="note">复核记录 <textarea id="note" rows="2" placeholder="仅保留在当前事项，暂缓时需填写理由"></textarea></label>
+   <footer><small id="feedback" role="status"></small><div class="tools"><button id="later">暂缓</button><button class="primary" id="seen">已核对，下一项</button></div></footer></div>
+  </article>
+ </div>
+ <div id="blank" hidden><h2 id="title"></h2><p id="why"></p><button id="recover">返回八项变化示例</button></div>
+</section>
+<footer class="legend"><span>仅覆盖已观测的结构元数据。业务口径、数据回填与回滚需另行验证。</span><span>本地演示 · 合成数据 · 刷新即重置</span></footer>
+</main>
+<dialog id="modal" aria-labelledby="heading">
+<div class="row"><h2 id="heading"></h2><button id="dismiss">关闭</button></div><p id="caption"></p>
+<pre id="body"></pre><img src="images/review.png" hidden id="capture" alt="当前版本的本轮变化复核界面">
+<footer><button id="switch" hidden>查看历史比较</button><button id="confirm" class="primary" hidden>确认完成</button></footer></dialog>
+<script>
+const $=id=>document.getElementById(id)
+const entries=[
+ ['h','移除外键','orders.orders_owner_fk','user_id → users.id','同名新约束 → partners.id','订单的用户标识从 users 改为指向 partners。旧订单能否找到对应记录？同时核对写入逻辑和新增的同名外键。',1],
+ ['h','新增外键','orders.orders_owner_fk','同名旧约束 → users.id','user_id → partners.id','目标表改为 partners。已有订单的 user_id 是否都能匹配到新的主键？',0],
+ ['h','未观测到表','audit','2 个字段','本次未观测到','请检查采集权限、命名变化和迁移脚本。单次采集无法证明表已删除。'],
+ ['h','未观测到字段','orders.legacy_note','text NOT NULL','本次未观测到','检查旧版订单导出和写入语句，确认历史备注的保存策略。'],
+ ['h','疑似字段改名','orders.old_name','old_name · text','new_name · text','核对迁移脚本与兼容窗口，确认两个字段表达同一含义。'],
+ ['m','修改默认值','orders.user_id','无默认值','gen_random_uuid()','数据库生成的新 UUID 是否已有对应的 partners 记录？核对外键约束和插入路径。',1],
+ ['m','新增非空字段','orders.priority','未定义','integer NOT NULL','核对存量数据如何回填，以及旧版写入是否提供优先级。'],
+ ['l','新增表','partners','未观测到','id · uuid · 主键','确认表的用途和负责人，并记录与 orders 的关联。',1]
+]
+const names={h:'高风险',m:'中风险',l:'低风险'}
+const scenarios={
+ no:['未建立比较起点','当前只采集到目标快照。建立起点后，下一次采集才能判断变化。'],
+ failed:['比较失败，结果未知','未能读取起点快照。请重试或重新选择版本，现有复核记录保持不变。'],
+ partial:['比较覆盖不完整','发现序列发生变化，当前版本尚未比较此类对象。请人工核对，暂不能得出无变更结论。'],
+ empty:['已比较，覆盖范围内无结构变化','这是另一对合成快照。已检查的对象无差异，依然需要独立核对业务含义。']
+}
+let choice=0, filter='all', decisions=[], notes=[], closed=false, showingHistory=false
+const mode=()=>$('scenario').value
+const state=i=>decisions[i]||'待复核'
+const pending=()=>entries.filter((_,i)=>state(i)!=='已核对').length
+const included=i=>filter==='all'||(filter==='high'&&entries[i][0]==='h')||(filter==='todo'&&state(i)!=='已核对')||(filter==='later'&&state(i)==='已暂缓')
+const short=matchMedia('(max-width:790px)')
+function pick(i){
+ choice=i
+ if(!included(i))filter='all'
+ $('panes').classList.add('focus')
+ render()
+ if(short.matches){$('back').focus();$('detail').scrollIntoView({block:'start'})}
+ else $('list').querySelector('[aria-current=true]')?.focus({preventScroll:true})
+}
+function render(){
+ const scene=mode(), ok=scene==='ok', empty=scene==='empty', n=pending()
+ $('count').textContent=ok?(closed?'本轮已完成':'已核对 '+(8-n)+' / 8'):(empty?'已比较':'尚无结论')
+ $('remain').textContent=ok&&n?'剩余 '+n+' 项':''
+ $('bar').style.width=(ok?(8-n)*12.5:empty?100:0)+'%'
+ $('preview').disabled=!ok&&!empty
+ $('closeRound').disabled=!ok||!!n||closed
+ $('closeRound').textContent=ok&&closed?'本轮已完成':'完成本轮'
+ $('scope').textContent=scene==='no'?'目标  a016bdef':empty?'起点  ed058f21　→　目标  55e162c0':'起点  719c1d82　→　目标  a016bdef'
+ $('totals').innerHTML=ok?'<b>8 项结构变化</b><span class="pill h">5 高风险</span><span class="pill m">2 中风险</span><span class="pill l">1 低风险</span>':empty?'<b>0 项结构变化</b>':'<b>暂不可导出比较证据</b>'
+ $('panes').hidden=!ok
+ $('blank').hidden=ok
+ if(!ok){[$('title').textContent,$('why').textContent]=scenarios[scene];return}
+ document.querySelectorAll('[data-filter]').forEach(el=>el.setAttribute('aria-pressed',el.dataset.filter===filter))
+ const ids=entries.map((_,i)=>i).filter(included)
+ if(!ids.includes(choice))choice=ids[0]??0
+ $('list').replaceChildren()
+ for(const i of ids){
+  const [risk,action,key]=entries[i],btn=document.createElement('button')
+  btn.innerHTML='<div class="optiontop"><span><span class="pill '+risk+'">'+names[risk]+'</span><b>'+action+'</b></span><small>'+state(i)+'</small></div><code>'+key+'</code>'
+  btn.setAttribute('aria-current',i===choice)
+  btn.onclick=()=>pick(i)
+  $('list').append(btn)
+ }
+ $('detail').hidden=!ids.length
+ if(!ids.length){$('list').innerHTML='<p>此筛选下暂无事项。</p>';$('panes').classList.remove('focus');return}
+ const [r,a,k,prev,next,hint,related]=entries[choice]
+ $('risk').className='pill '+r
+ $('risk').textContent=names[r]
+ $('status').textContent=state(choice)
+ $('action').textContent=a
+ $('key').textContent='public.'+k
+ $('old').textContent=prev
+ $('new').textContent=next
+ $('hint').textContent=hint
+ $('related').hidden=related===undefined
+ if(related!==undefined){$('related').textContent='关联变化 · '+entries[related][1]+'　→';$('related').onclick=()=>pick(related)}
+ $('note').value=notes[choice]||''
+ $('note').disabled=closed
+ $('later').disabled=closed||!$('note').value.trim()
+ $('seen').disabled=closed
+ $('seen').textContent=state(choice)==='已核对'?'重新打开':'已核对，下一项'
+ $('feedback').textContent=closed?'已保存本轮的起点和目标':'仅记录复核决定，不执行 SQL'
+ $('list').querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest'})
+}
+function changeDecision(value){
+ const original=choice
+ decisions[original]=value
+ if(value==='已核对'){
+  for(let i=1;i<entries.length;i++){const candidate=(original+i)%8;if(included(candidate)&&state(candidate)!=='已核对'){choice=candidate;break}}
+ }
+ render()
+ $('feedback').textContent=entries[original][1]+' · '+(value||'已重新打开')
+ if(short.matches&&choice!==original)$('detail').scrollIntoView({block:'start'})
+}
+function openModal(picture,commit){
+ $('modal').classList.toggle('wide',picture)
+ $('confirm').hidden=!commit
+ $('switch').hidden=$('capture').hidden=!picture
+ $('body').hidden=picture
+ if(!$('modal').open)$('modal').showModal()
+}
+function compare(){
+ const hist=showingHistory
+ $('heading').textContent=hist?'现状 · 历史比较':'现状 · 本轮复核'
+ $('caption').textContent=hist?'同一组变化在历史比较里已有操作、风险和筛选。':'两条同名外键都显示为「结构变化 · 待复核」，列表中无法辨认哪条是删除。'
+ $('capture').src='images/'+(hist?'compare':'review')+'.png'
+ $('capture').alt=$('heading').textContent+' · 合成数据，Chromium 截图'
+ $('switch').textContent=hist?'查看本轮复核':'查看历史比较'
+ openModal(true,false)
+}
+function receipt(commit){
+ const zero=mode()==='empty'
+ $('heading').textContent=commit?'确认完成本轮复核':'PR 证据预览'
+ $('caption').textContent=commit?'完成后将保留这对快照的比较结果。':zero?'无变化仅适用于本次比较范围。':closed?'已完成 · 使用原始快照对。':'复核草稿 · 尚未完成，仅供讨论。'
+ $('body').textContent=['store_demo  /  PostgreSQL 17',$('scope').textContent,zero?'已检查范围内 0 项变化，0 项高风险':'8 项变化 · 5 项高风险 · '+pending()+' 项未完成','',...(zero?[]:entries.map(([r,a,k],i)=>names[r]+'  '+a+'  '+k+'  ·  '+state(i))),'','仅核对结构元数据，未验证数据回填与回滚。','演示未绑定代码版本，不会发送到 GitHub。'].join('\n')
+ openModal(false,commit)
+}
+$('note').oninput=()=>{notes[choice]=$('note').value;$('later').disabled=!$('note').value.trim()}
+$('later').onclick=()=>changeDecision('已暂缓')
+$('seen').onclick=()=>changeDecision(state(choice)==='已核对'?'':'已核对')
+$('back').onclick=()=>{$('panes').classList.remove('focus');$('list').querySelector('[aria-current=true]')?.focus()}
+document.querySelectorAll('[data-filter]').forEach(el=>el.onclick=()=>{filter=el.dataset.filter;render()})
+$('scenario').onchange=()=>{$('panes').classList.remove('focus');render()}
+$('reset').onclick=()=>{decisions=[];notes=[];choice=0;filter='all';closed=false;$('recover').click()}
+$('recover').onclick=()=>{$('scenario').value='ok';$('scenario').onchange()}
+$('before').onclick=()=>{showingHistory=false;compare()}
+$('switch').onclick=()=>{showingHistory=!showingHistory;compare()}
+$('preview').onclick=()=>receipt(false)
+$('closeRound').onclick=()=>receipt(true)
+$('dismiss').onclick=()=>$('modal').close()
+$('confirm').onclick=()=>{closed=true;$('modal').close();render()}
+render()
+</script>
+</body></html>

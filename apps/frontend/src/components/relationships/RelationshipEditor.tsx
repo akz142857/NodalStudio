@@ -77,7 +77,7 @@ export function RelationshipEditor({ snapshot, relationship, onValidate, onSave,
     if (!canSave || pending.current) return;
     pending.current = true; setSaving(true); setError("");
     try {
-      const saved = await onSave({ id: relationship?.id, sourceId: snapshot.sourceId, source, target,
+      const saved = await onSave({ id: relationship?.id, expectedVersion: relationship?.editVersion, sourceId: snapshot.sourceId, source, target,
         name: name.trim() || `${source.table}_${source.columns.join("_")}_${target.table}_${target.columns.join("_")}`.slice(0, 160),
         note: note.trim() || null, cardinality: resolvedCardinality, origin: relationship?.origin ?? "manual", evidence: relationship?.evidence ?? [], disabled: relationship?.status === "disabled", allowTypeMismatch });
       onSaved(saved);

@@ -27,6 +27,10 @@ describe("task schema evidence", () => {
   it("invalidates the attached pair on checkout drift, snapshot deletion, replacement, or a new selection", () => {
     const comparison = { ...capturedComparison(change, before, after)!, headCommit: checkout.headCommit, diffFingerprint: checkout.fingerprint };
     expect(schemaEvidenceStatus(comparison, checkout, before, after)).toBe("attached");
+    expect(schemaEvidenceStatus({ ...comparison, beforeId: after.id, beforeFingerprint: after.fingerprint }, checkout, after, after))
+      .toBe("review");
+    expect(schemaEvidenceStatus(comparison, checkout, before, { ...after, database: { ...after.database, name: "other" } }))
+      .toBe("review");
     expect(schemaEvidenceStatus(comparison, { ...checkout, fingerprint: "different" }, before, after)).toBe("review");
     expect(schemaEvidenceStatus(comparison, { ...checkout, headCommit: "main" }, before, after)).toBe("review");
     expect(schemaEvidenceStatus(comparison, checkout, undefined, after)).toBe("review");

@@ -1,3 +1,4 @@
+import { shareableModel } from "../../github/publication-evidence";
 import type { GitHubTaskItem } from "../../../platform/github";
 import type { ReviewCommentExcerpt } from "../../github/github-evidence";
 import type { AgentTaskRecord } from "../agents/agent-types";
@@ -8,12 +9,14 @@ import { prReviewKey } from "../code-review-scope";
 export function collectPrSummaryInput(
   projectKey: string,
   item: GitHubTaskItem,
-  task?: Pick<AgentTaskRecord, "externalRef" | "attachedEvidence"> | null,
+  task?: AgentTaskRecord | Pick<AgentTaskRecord, "externalRef" | "attachedEvidence"> | null,
 ) {
   const ext = task?.externalRef;
   const complete = Boolean(item.baseSha && item.headSha && item.kind === "pr");
   const key = prReviewKey(projectKey, item);
   const matches = complete && ext?.kind === "pr" && prReviewKey(projectKey, ext) === key;
+  const bound = matches && task && "id" in task ? task : null;
+  const model = bound && shareableModel(bound, bound.attachedEvidence?.schemaComparison?.headCommit === item.headSha);
   function comments(scope: string): ReviewCommentExcerpt[] {
     return Object.entries(listProjectLineComments(scope)).flatMap(([path, entries]) =>
       entries.filter((comment) => isLineCommentOpen(comment) && (scope !== key || comment.scope === "pr")).map(({ line, text }) => ({ path, line, text })),
@@ -31,7 +34,8 @@ export function collectPrSummaryInput(
     // The task can be rebound to a newer revision while retaining its old evidence.
     // Schema snapshots have no PR base attestation. Always require explicit review.
     initialModelSelected: false,
-    modelEvidenceMarkdown: matches ? task?.attachedEvidence?.modelMigrationMarkdown : null,
+    modelEvidenceMarkdown: model?.markdown ?? null,
+    modelEvidenceTask: bound,
     initialTestSummary: matches && task?.attachedEvidence?.testedCommitSha === item.headSha
       ? task?.attachedEvidence?.testSummary : null,
   };

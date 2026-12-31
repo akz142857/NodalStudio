@@ -135,6 +135,8 @@ export interface SchemaCanvasProps {
   beforeSnapshot?: DatabaseSnapshot;
   onSelectTable: (table: TableDefinition | undefined, columnName?: string) => void;
   selectedTable?: TableDefinition;
+  focusedColumn?: string;
+  onVisibleTableCount?: (count: number | undefined) => void;
   locateRequest?: CanvasLocateRequest;
   onLocateComplete?: (request: CanvasLocateRequest) => void;
   navigationReady?: boolean;
@@ -164,7 +166,7 @@ export interface SchemaCanvasProps {
   }) => Promise<RelationshipValidation>;
   onCreateLogicalRelationship?: (input: SaveLogicalRelationshipInput) => Promise<LogicalRelationship>;
   onUpdateLogicalRelationship?: (input: SaveLogicalRelationshipInput) => Promise<LogicalRelationship>;
-  onDeleteLogicalRelationship?: (relationshipId: string) => Promise<void>;
+  onDeleteLogicalRelationship?: (relationshipId: string, expectedVersion: number) => Promise<void>;
   onIgnoreRelationshipInference?: (relationshipKey: string) => Promise<void>;
   onRestoreRelationshipInference?: (relationshipKey: string) => Promise<void>;
   relationshipBatchApi?: import("../platform/relationship-batches").RelationshipBatchApi;
@@ -198,6 +200,8 @@ function SchemaCanvasInner({
   beforeSnapshot,
   onSelectTable,
   selectedTable,
+  focusedColumn,
+  onVisibleTableCount,
   locateRequest,
   onLocateComplete,
   navigationReady = true,
@@ -249,8 +253,12 @@ function SchemaCanvasInner({
     setFocusNodeId(undefined);
   }
   const locateKey = locateRequest?.sourceId === snapshot.sourceId && locateRequest.snapshotId === snapshot.id ? JSON.stringify(locateRequest) : undefined;
+  const changeScope = JSON.stringify([snapshot.sourceId, snapshot.id, changeSet?.id, savedView?.id, query, focusNodeId, temporaryViewKind]);
+  const [neighborhoodScope, setNeighborhoodScope] = useState<string>();
+  const showingNeighbors = neighborhoodScope === changeScope;
+  if (neighborhoodScope && !showingNeighbors) setNeighborhoodScope(undefined);
   const [previousLocate, setPreviousLocate] = useState<string>();
-  if (locateKey && previousLocate !== locateKey) { setPreviousLocate(locateKey); setFocusNodeId(undefined); }
+  if (locateKey && previousLocate !== locateKey) { setPreviousLocate(locateKey); setFocusNodeId(undefined); setNeighborhoodScope(undefined); }
   const [boxSelectMode, setBoxSelectMode] = useState(false);
   const [canvasLocked, setCanvasLocked] = useState(false);
   const spacePanMode = useKeyPress(interactionPaused ? null : "Space") && !interactionPaused;
@@ -283,18 +291,36 @@ function SchemaCanvasInner({
     setRelationshipReviewRequest((current) => ({ revision: (current?.revision ?? 0) + 1, candidateKey }));
     setRelationshipManagerOpen(true);
   }
-  const [relationshipManagerSource, setRelationshipManagerSource] = useState(snapshot.sourceId);
-  if (relationshipManagerSource !== snapshot.sourceId) { setRelationshipManagerSource(snapshot.sourceId); setRelationshipManagerOpen(false); }
-  const [relationshipToDelete, setRelationshipToDelete] = useState<{ relationship: LogicalRelationship; sourceId: string; snapshotId: string }>();
-  if (relationshipToDelete && (relationshipToDelete.sourceId !== snapshot.sourceId || relationshipToDelete.snapshotId !== snapshot.id)) setRelationshipToDelete(undefined);
+  const [relationshipToDelete, setRelationshipToDelete] = useState<LogicalRelationship>();
   const [relationshipActionError, setRelationshipActionError] = useState("");
   const [connectionDragSource, setConnectionDragSource] = useState<RelationshipEndpoint>();
   const [selectedEdgeAnchor, setSelectedEdgeAnchor] = useState<{ edgeId: string; x: number; y: number }>();
   const [columnContextMenu, setColumnContextMenu] = useState<{ x: number; y: number; origin: HTMLElement; source: RelationshipEndpoint }>();
-  const relationshipsEditable = !readOnlyPreview && !changeSet && Boolean(onValidateLogicalRelationship && onCreateLogicalRelationship);
+  const relationshipsEditable = runtimeKind === "desktop" && !readOnlyPreview && !changeSet && temporaryViewKind !== "historical"
+    && (!latestSnapshotId || latestSnapshotId === snapshot.id)
+    && Boolean(onValidateLogicalRelationship && onCreateLogicalRelationship);
+  // A history preview can reuse the current snapshot id. Never rebind an open
+  // edit, deletion or inference review to a different snapshot or write scope.
+  const editScope = JSON.stringify([snapshot.sourceId, snapshot.id, relationshipsEditable]);
+  const [relationshipScope, setRelationshipScope] = useState(editScope);
+  if (relationshipScope !== editScope) {
+    setRelationshipScope(editScope);
+    setRelationshipManagerOpen(false);
+    setRelationshipReviewRequest(undefined);
+    setRelationshipDraft(undefined);
+    setRelationshipPickSource(undefined);
+    setRelationshipPickExisting(undefined);
+    setRelationshipRebindSourceSelection(undefined);
+    setRelationshipToDelete(undefined);
+    setRelationshipActionError("");
+    setConnectionDragSource(undefined);
+    setColumnContextMenu(undefined);
+    setSelectedEdgeId(undefined);
+    setSelectedEdgeAnchor(undefined);
+  }
   const fieldConnection = useFieldRowConnection({
     enabled: relationshipsEditable && !canvasLocked && !spacePanMode && !boxSelectMode && !exportRendering && !interactionPaused && !relationshipDraft && !relationshipPickSource && !relationshipRebindSourceSelection,
-    scope: `${layoutFingerprint}:${query}:${savedView?.id ?? ""}:${focusNodeId ?? ""}`,
+    scope: `${layoutFingerprint}:${changeScope}:${showingNeighbors}`,
     onStart: setConnectionDragSource,
     onComplete: (source, target) => setRelationshipDraft({ source, target, origin: "manual" }),
   });
@@ -302,11 +328,14 @@ function SchemaCanvasInner({
     !readOnlyPreview && (inferredRelationshipOverride ?? canvasSettings.showInferredRelationships);
   const showPhysicalRelationships =
     physicalRelationshipOverride ?? canvasSettings.showDeclaredRelationships;
+  // Loading change indicators alone must not relayout an existing workspace.
+  const neighborhoodChanges = showingNeighbors ? modelTableChanges : undefined;
   const graph = useMemo(
     () => {
       const built = buildSchemaGraph(snapshot, {
         query,
         focusNodeId,
+        changeNeighborhood: showingNeighbors ? { liveChanges: neighborhoodChanges } : undefined,
         changeSet,
         beforeSnapshot,
         rootNodeIds: savedView?.rootTableKeys.map((key) => tableNodeId(key.schema, key.name)),
@@ -343,8 +372,19 @@ function SchemaCanvasInner({
         } })),
       } : built;
     },
-    [beforeSnapshot, canvasSettings.edgeNotation, canvasSettings.edgeStyle, canvasSettings.fieldLevelEdges, canvasSettings.indexes, canvasSettings.maxInitialColumns, canvasSettings.relationshipHighlightDepth, canvasSettings.showCardinality, canvasSettings.showReferentialActions, canvasSettings.showRelationNames, canvasSettings.showTableComments, changeSet, colorBlindPalette, crowsFootIdPrefix, focusNodeId, highContrastRelations, onPreviewRows, onOpenQuery, query, readOnlyPreview, relationshipsEditable, savedView, semantics?.annotations, semantics?.domainGroups, semantics?.logicalRelationships, semantics?.ignoredRelationshipInferences, showInferredRelationships, showInvalidRelationships, showLogicalRelationships, showPhysicalRelationships, snapshot],
+    [showingNeighbors, neighborhoodChanges, beforeSnapshot, canvasSettings.edgeNotation, canvasSettings.edgeStyle, canvasSettings.fieldLevelEdges, canvasSettings.indexes, canvasSettings.maxInitialColumns, canvasSettings.relationshipHighlightDepth, canvasSettings.showCardinality, canvasSettings.showReferentialActions, canvasSettings.showRelationNames, canvasSettings.showTableComments, changeSet, colorBlindPalette, crowsFootIdPrefix, focusNodeId, highContrastRelations, onPreviewRows, onOpenQuery, query, readOnlyPreview, relationshipsEditable, savedView, semantics?.annotations, semantics?.domainGroups, semantics?.logicalRelationships, semantics?.ignoredRelationshipInferences, showInferredRelationships, showInvalidRelationships, showLogicalRelationships, showPhysicalRelationships, snapshot],
   );
+  // Export confirmation reflects the filtered graph, including saved views and
+  // temporary neighborhoods. Viewport culling must not affect this number.
+  useLayoutEffect(() => {
+    onVisibleTableCount?.(graph.nodes.length);
+    return () => onVisibleTableCount?.(undefined);
+  }, [onVisibleTableCount, graph.nodes.length]);
+  const changedTableCount = useMemo(() => {
+    if (!changeSet && !modelTableChanges?.size) return 0;
+    return graph.nodes.filter(({ data }) => data.changeStatus || modelTableChanges?.has(modelTableKey(data.table.key))).length;
+  }, [changeSet, graph.nodes, modelTableChanges]);
+  if (showingNeighbors && !changedTableCount) setNeighborhoodScope(undefined);
   const [nodes, setNodes] = useNodesState<TableNodeType>(graph.nodes);
   const latestNodes = useRef(nodes);
   const selectedNodeIds = useRef(new Set<string>());
@@ -379,17 +419,18 @@ function SchemaCanvasInner({
   const selectionScope = `${snapshot.sourceId}:${snapshot.id}:${changeSet?.id ?? "current"}`;
   const lastSelectionScope = useRef<string | undefined>(undefined);
   // Scope identity must never contain translated display text.
-  const temporaryMode = temporaryViewKind ?? (temporaryViewLabel ? "custom" : readOnlyPreview ? "ddl" : changeSet ? "comparison" : runtimeKind === "web" ? "web"
+  const temporaryMode = showingNeighbors ? "change-neighborhood" : temporaryViewKind ?? (temporaryViewLabel ? "custom" : readOnlyPreview ? "ddl" : changeSet ? "comparison" : runtimeKind === "web" ? "web"
     : savedView && !persistentViewId ? "domain" : query ? "search" : focusNodeId ? "focus" : undefined);
-  const temporaryReason = temporaryViewLabel || (temporaryViewKind === "historical" ? bt("business.historicalSnapshot") : temporaryViewKind === "discovery" ? bt("businessExtra.discoveryTemporaryView") : readOnlyPreview ? bt("business.readOnlyDDLPreviewNoSourceWorkspaceOrDatabase") : changeSet ? bt("business.comparisonDiagram") : runtimeKind === "web" ? bt("business.sharedWebDiagram")
+  const temporaryReason = showingNeighbors ? bt("modelChanges.neighborhood") : temporaryViewLabel || (temporaryViewKind === "historical" ? bt("business.historicalSnapshot") : temporaryViewKind === "discovery" ? bt("businessExtra.discoveryTemporaryView") : readOnlyPreview ? bt("business.readOnlyDDLPreviewNoSourceWorkspaceOrDatabase") : changeSet ? bt("business.comparisonDiagram") : runtimeKind === "web" ? bt("business.sharedWebDiagram")
     : savedView && !persistentViewId ? bt("business.businessDomain") : query ? bt("business.searchResults") : focusNodeId ? bt("business.focusedDiagram") : undefined);
   const shareEdgeRendering = graph.edges.length >= SHARED_EDGE_THRESHOLD;
   const batchedExport = nodes.length >= 100 || shareEdgeRendering;
   const inPlaceExport = exportRendering && !batchedExport;
+  const largeModel = nodes.length >= Math.min(canvasSettings.largeModelThreshold, renderDegradeThreshold);
   const canvasInteraction = useMemo(() => ({
-    spacePanMode, canvasLocked, rowConnectionActive: fieldConnection.active, overviewEnabled: nodes.length >= 100,
+    spacePanMode, canvasLocked, rowConnectionActive: fieldConnection.active, overviewEnabled: largeModel,
     exportRendering: inPlaceExport, layoutEditingDisabled: canvasLocked || inPlaceExport || !layoutReady || (!temporaryMode && !layoutLoaded),
-  }), [spacePanMode, canvasLocked, fieldConnection.active, layoutReady, temporaryMode, layoutLoaded, nodes.length, inPlaceExport]);
+  }), [spacePanMode, canvasLocked, fieldConnection.active, layoutReady, temporaryMode, layoutLoaded, largeModel, inPlaceExport]);
   const layoutScope = JSON.stringify([selectionScope, query, focusNodeId, savedView?.id, runtimeKind, layoutLoaded, readOnlyPreview, temporaryMode]);
   const historyScope = useMemo(() => JSON.stringify([layoutScope, graph.nodes.map((node) => node.id).sort()]), [layoutScope, graph.nodes]);
   const layoutHistory = useRef(new DiagramLayoutHistory());
@@ -649,7 +690,7 @@ function SchemaCanvasInner({
             : undefined
         : undefined;
       const modelChangeStatus = modelTableChanges?.get(modelTableKey(node.data.table.key))?.status;
-      return [node.id, { inspectorFocused, relationshipHighlighted, relationshipColumn, relationshipConnectTargets, modelChangeStatus }] as const;
+      return [node.id, { inspectorFocused, focusedColumn: inspectorFocused ? focusedColumn : undefined, relationshipHighlighted, relationshipColumn, relationshipConnectTargets, modelChangeStatus }] as const;
     }));
     const cache = new WeakMap<TableNodeType["data"], TableNodeType["data"]>();
     return (current: TableNodeType[]) => current.map((node) => {
@@ -659,7 +700,7 @@ function SchemaCanvasInner({
       if (!data) { data = { ...node.data, ...overlay }; cache.set(node.data, data); }
       return { ...node, data };
     });
-  }, [activeRelationshipSource, graph.nodes, modelTableChanges, selectedEdge, selectedTableNodeId]);
+  }, [activeRelationshipSource, graph.nodes, modelTableChanges, selectedEdge, selectedTableNodeId, focusedColumn]);
   const displayedNodes = useMemo(() => presentNodes(nodes), [presentNodes, nodes]);
 
   const endpointFromHandle = useCallback((nodeId: string | null | undefined, handleId: string | null | undefined): RelationshipEndpoint | undefined => {
@@ -711,8 +752,8 @@ function SchemaCanvasInner({
   const requestRelationshipDeletion = useCallback((relationship: LogicalRelationship) => {
     if (!relationshipsEditable || !onDeleteLogicalRelationship || relationship.sourceId !== snapshot.sourceId) return;
     setRelationshipActionError("");
-    setRelationshipToDelete({ relationship, sourceId: snapshot.sourceId, snapshotId: snapshot.id });
-  }, [onDeleteLogicalRelationship, relationshipsEditable, snapshot.sourceId, snapshot.id]);
+    setRelationshipToDelete(relationship);
+  }, [onDeleteLogicalRelationship, relationshipsEditable, snapshot.sourceId]);
 
   const deleteSelectedLogicalRelationship = useCallback(() => {
     if (selectedLogicalRelationship) requestRelationshipDeletion(selectedLogicalRelationship);
@@ -898,8 +939,9 @@ function SchemaCanvasInner({
       setSelectedEdgeId(undefined);
       setNodes((current) => current.map((node) => node.selected ? { ...node, selected: false } : node));
       onSelectTable(undefined);
-      if (focusNodeId) {
+      if (focusNodeId || showingNeighbors) {
         setFocusNodeId(undefined);
+        setNeighborhoodScope(undefined);
       } else {
         void fitView({ duration: graph.nodes.length >= 500 ? 0 : canvasDuration(300), padding: canvasFitPadding(workspaceRef.current), maxZoom: 1 });
       }
@@ -914,7 +956,7 @@ function SchemaCanvasInner({
       window.removeEventListener("nodalstudio:focus-selected-table", focusSelectedTable);
       window.removeEventListener("nodalstudio:view-all-tables", viewAllTables);
     };
-  }, [autoLayoutTables, fitView, focusNodeId, graph.nodes.length, nodes, onSelectTable, selectedTable, setNodes, interactionPaused]);
+  }, [autoLayoutTables, fitView, focusNodeId, showingNeighbors, graph.nodes.length, nodes, onSelectTable, selectedTable, setNodes, interactionPaused]);
 
   const finishNodeDrag = useCallback(() => {
     draggingRef.current = false;
@@ -1017,6 +1059,17 @@ function SchemaCanvasInner({
       title={controls?.picker ?? <h2>{savedView?.name ?? (temporaryViewKind === "historical" ? bt("business.historicalModel") : changeSet ? bt("business.schemaComparison") : readOnlyPreview ? bt("business.dDLPreview") : bt("business.fullModel"))}</h2>}
       tableCount={graph.nodes.length} viewActions={controls?.menu}
       tools={<>
+        {changedTableCount > 0 && <button type="button" className="workspace-change-neighborhood"
+          aria-pressed={showingNeighbors} disabled={exportRendering}
+          title={bt("modelChanges.neighborhoodHelp")}
+          onClick={() => {
+            setSelectedEdgeId(undefined);
+            setNodes((current) => current.map((node) => node.selected ? { ...node, selected: false } : node));
+            onSelectTable(undefined);
+            setNeighborhoodScope(showingNeighbors ? undefined : changeScope);
+          }}>
+          {bt("modelChanges.neighborhoodCount", { count: changedTableCount })}
+        </button>}
         {layoutActions("history")}
         {controls?.createAction && <div className="workspace-selection-tools">{controls.createAction}</div>}
       </>} />
@@ -1027,7 +1080,7 @@ function SchemaCanvasInner({
   </>;
 
   return (
-    <div className="schema-canvas-workspace" ref={workspaceRef} aria-busy={exportRendering} inert={interactionPaused}>
+    <div className="schema-canvas-workspace" data-color-blind={colorBlindPalette || undefined} ref={workspaceRef} aria-busy={exportRendering} inert={interactionPaused}>
       {onApplyView && onSaveView && onDeleteView && !readOnlyPreview && !changeSet && runtimeKind === "desktop" ? <SavedViewsToolbar key={`${snapshot.sourceId}:${snapshot.id}:${savedView?.id ?? "full"}`}
         snapshot={snapshot} views={semantics?.savedViews ?? []} activeView={savedView} selectedKeys={selectedTableKeys}
         positions={serializeCanvasLayout(nodes, storedLayout?.positions)} viewport={getViewport()} layouts={semantics?.viewLayouts}
@@ -1070,7 +1123,7 @@ function SchemaCanvasInner({
         aria-disabled={exportRendering || undefined}
         className={[
           "schema-canvas-flow",
-          nodes.length >= Math.min(100, canvasSettings.largeModelThreshold, renderDegradeThreshold) ? "large-model-mode" : "",
+          largeModel ? "large-model-mode" : "",
           spacePanMode ? "space-pan-mode" : "",
           boxSelecting ? "box-select-mode" : "",
           selectedNodes.length > 1 ? "multiple-tables-selected" : "",
@@ -1094,7 +1147,7 @@ function SchemaCanvasInner({
         }}
         onEdgesChange={onEdgesChange}
         onConnectStart={(_event, params) => {
-          if (params.handleType !== "source") return;
+          if (!relationshipsEditable || params.handleType !== "source") return;
           setConnectionDragSource(endpointFromHandle(params.nodeId, params.handleId));
         }}
         onConnectEnd={() => setConnectionDragSource(undefined)}
@@ -1103,12 +1156,13 @@ function SchemaCanvasInner({
         connectionDragThreshold={6}
         autoPanOnConnect
         onConnect={(connection) => {
+          if (!relationshipsEditable) return;
           const source = connectionEndpoint(connection, "source");
           const target = connectionEndpoint(connection, "target");
           if (source && target) setRelationshipDraft({ source, target, origin: "manual" });
         }}
         nodesDraggable={!spacePanMode && !canvasInteraction.layoutEditingDisabled}
-        nodesConnectable={!canvasLocked}
+        nodesConnectable={relationshipsEditable && !canvasLocked}
         elementsSelectable={!canvasLocked && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection}
         selectionKeyCode={interactionPaused ? null : "Shift"}
         multiSelectionKeyCode={interactionPaused ? null : multiSelectionKeys}
@@ -1266,7 +1320,7 @@ function SchemaCanvasInner({
       ) : null}
       {relationshipRebindSourceSelection ? <div className="relationship-pick-hint">{bt("business.selectANewSourceFieldFor")} {relationshipRebindSourceSelection.name} <button type="button" onClick={() => setRelationshipRebindSourceSelection(undefined)}>{bt("business.cancel")}</button></div> : null}
       {relationshipPickSource ? <RelationshipTargetPicker snapshot={snapshot} source={relationshipPickSource} onSelect={chooseRelationshipTarget} onCancel={() => { setRelationshipPickSource(undefined); setRelationshipPickExisting(undefined); }} /> : null}
-      {relationshipDraft && onValidateLogicalRelationship ? (
+      {relationshipsEditable && relationshipDraft && onValidateLogicalRelationship ? (
         <RelationshipCreatePopover
           key={`${relationshipDraft.relationship?.id ?? "new"}:${relationshipDraft.source.schema}.${relationshipDraft.source.table}.${relationshipDraft.source.columns.join(",")}:${relationshipDraft.target.schema}.${relationshipDraft.target.table}.${relationshipDraft.target.columns.join(",")}`}
           sourceId={snapshot.sourceId}
@@ -1291,6 +1345,7 @@ function SchemaCanvasInner({
             if (!selectedLogicalRelationship || !onUpdateLogicalRelationship) return;
             void onUpdateLogicalRelationship({
               id: selectedLogicalRelationship.id,
+              expectedVersion: selectedLogicalRelationship.editVersion,
               sourceId: snapshot.sourceId,
               name: selectedLogicalRelationship.name,
               source: selectedLogicalRelationship.source,
@@ -1329,7 +1384,7 @@ function SchemaCanvasInner({
         />
       ) : null}
       {relationshipsEditable && onValidateLogicalRelationship && onCreateLogicalRelationship ? <RelationshipManager
-        key={snapshot.sourceId}
+        key={editScope}
         open={relationshipManagerOpen}
         snapshot={snapshot}
         relationships={semantics?.logicalRelationships ?? []}
@@ -1363,6 +1418,7 @@ function SchemaCanvasInner({
         onDelete={onDeleteLogicalRelationship ? requestRelationshipDeletion : undefined}
         onToggle={onUpdateLogicalRelationship ? (relationship) => onUpdateLogicalRelationship({
           id: relationship.id,
+          expectedVersion: relationship.editVersion,
           sourceId: snapshot.sourceId,
           name: relationship.name,
           source: relationship.source,
@@ -1376,10 +1432,14 @@ function SchemaCanvasInner({
         }) : undefined}
       /> : null}
       {relationshipToDelete && relationshipsEditable && onDeleteLogicalRelationship ? <RelationshipDeleteDialog
-        key={`${relationshipToDelete.sourceId}:${relationshipToDelete.relationship.id}`}
-        relationship={relationshipToDelete.relationship}
+        key={`${relationshipToDelete.sourceId}:${relationshipToDelete.id}`}
+        relationship={relationshipToDelete}
         onCancel={() => setRelationshipToDelete(undefined)}
-        onDelete={() => onDeleteLogicalRelationship(relationshipToDelete.relationship.id)}
+        onDelete={async () => {
+          const { id, editVersion } = relationshipToDelete;
+          if (editVersion === undefined) throw new Error(bt("business.logicalRelationshipEditingIsUnavailable"));
+          await onDeleteLogicalRelationship(id, editVersion);
+        }}
         onDeleted={() => {
           setSelectedEdgeId(undefined);
           setRelationshipToDelete(undefined);
@@ -1398,7 +1458,7 @@ function SchemaCanvasInner({
             if (flowRef.current !== root || !root.isConnected || currentLayoutScope.current !== layoutScope) throw new Error(bt("business.theDiagramIsNoLongerOpen"));
           };
           const options = { root, viewport: getViewport(), snapshot, changeSet, beforeSnapshot, colorBlindPalette, locale,
-            scope: [savedView?.name, query ? bt("business.filteredBy", { value0: query }) : "", focusNodeId ? bt("business.focus", { value0: focusNodeId }) : ""].filter(Boolean).join(" · ") || bt("business.allTables") };
+            scope: [savedView?.name, showingNeighbors ? bt("modelChanges.neighborhood") : "", query ? bt("business.filteredBy", { value0: query }) : "", focusNodeId ? bt("business.focus", { value0: focusNodeId }) : ""].filter(Boolean).join(" · ") || bt("business.allTables") };
           setExportRendering(true);
           const mountStarted = performance.now();
           try {

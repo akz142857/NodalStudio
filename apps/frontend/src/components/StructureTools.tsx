@@ -1,5 +1,9 @@
+import { Button } from "../design-system/Button";
+import { ModalSurface } from "../design-system/ModalSurface";
+import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
+import "./model-export-dialog.css";
 import { useI18n } from "../i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { DatabaseSnapshot, NodalStudioPlatform, SemanticBundle } from "../platform";
 import { createSchemaReport, schemaReportFileName } from "../reports/schema-report";
 import { OperationFeedback } from "./OperationFeedback";
@@ -10,6 +14,7 @@ import { useOperation } from "./use-operation";
 interface StructureToolsProps {
   snapshot?: DatabaseSnapshot;
   semantics?: SemanticBundle;
+  visibleTableCount?: number;
   platform: NodalStudioPlatform;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -22,8 +27,15 @@ function focusMenuBoundary(menu: HTMLDivElement | null, end: boolean) {
   if (enabled?.length) focusMenuItem(menu, enabled[end ? enabled.length - 1 : 0]);
 }
 
-export function StructureTools({ snapshot, semantics, platform, open, onOpenChange, onPreviewDdl, onPreflight }: StructureToolsProps) {
-  const { t: bt } = useI18n();
+export function StructureTools({ snapshot, semantics, visibleTableCount, platform, open, onOpenChange, onPreviewDdl, onPreflight }: StructureToolsProps) {
+  const { t: bt, formatNumber, formatDate } = useI18n();
+  const visible = useContext(WorkspaceVisibleContext);
+  const [pending, setPending] = useState<{ kind: "report" | "viewer"; snapshot: DatabaseSnapshot; semantics: SemanticBundle }>();
+  if (pending && (!visible || pending.snapshot !== snapshot || pending.semantics !== semantics)) setPending(undefined);
+  const tableCount = pending?.snapshot.schemas.reduce((count, schema) => count + schema.tables.length, 0) ?? 0;
+  function requestExport(kind: "report" | "viewer") {
+    if (snapshot && semantics && !operation.busy && !pending) setPending({ kind, snapshot, semantics });
+  }
   const operation = useOperation(JSON.stringify([snapshot?.sourceId, snapshot?.id, snapshot?.fingerprint]));
   const [format, setFormat] = useState<"report" | "viewer">("report");
   const root = useRef<HTMLDivElement>(null);
@@ -101,19 +113,37 @@ export function StructureTools({ snapshot, semantics, platform, open, onOpenChan
         </button>
         <div role="separator" />
         <button type="button" role="menuitem" tabIndex={-1} aria-busy={operation.busy && format === "report"}
-          disabled={!semantics || operation.busy} onClick={() => perform(() => void exportReport("report"))}
+          disabled={!semantics || operation.busy} onClick={() => perform(() => requestExport("report"))}
           title={!semantics ? bt("business.theSemanticModelMustFinishLoadingBeforeExportingA") : bt("business.exportAStandaloneHTMLDataDictionaryForTheEntire")}>
           <ActionIcon name="report" />{operation.busy && format === "report" ? bt("business.exportingReport") : bt("navigation.exportStructureDocumentMenu")}
         </button>
         <button type="button" role="menuitem" tabIndex={-1} aria-busy={operation.busy && format === "viewer"}
-          disabled={!semantics || operation.busy} onClick={() => perform(() => void exportReport("viewer"))}
+          disabled={!semantics || operation.busy} onClick={() => perform(() => requestExport("viewer"))}
           title={!semantics ? bt("business.theCurrentSemanticModelMustFinishLoadingBeforeExport") : bt("business.exportOneEntireLoadedSnapshotAndCurrentSavedSemantics")}>
           <ActionIcon name="viewer" />{operation.busy && format === "viewer" ? bt("business.exportingOfflineViewer") : bt("navigation.exportInteractiveViewerMenu")}
         </button>
       </>}
     </div>}
+    {pending && <ModalSurface label={bt(pending.kind === "viewer" ? "modelExport.viewer" : "modelExport.report")}
+      onDismiss={() => setPending(undefined)}>
+      <section className="model-export-dialog ds-surface">
+        <h2>{bt(pending.kind === "viewer" ? "modelExport.viewer" : "modelExport.report")}</h2>
+        <p>{pending.snapshot.database.name} · {formatDate(pending.snapshot.capturedAt)}</p>
+        {visibleTableCount !== undefined && Number.isInteger(visibleTableCount) && visibleTableCount >= 0 && visibleTableCount < tableCount &&
+          <p>{bt("modelExport.visible", { visible: formatNumber(visibleTableCount), total: formatNumber(tableCount) })}</p>}
+        <strong>{tableCount === 1 ? bt("modelExport.one") : bt("modelExport.count", { count: formatNumber(tableCount) })}</strong>
+        <p>{bt("modelExport.notes")}</p>
+        <div className="model-export-actions">
+          <Button data-modal-focus onClick={() => setPending(undefined)}>{bt("business.cancel")}</Button>
+          <Button variant="primary" onClick={() => {
+            setPending(undefined);
+            void exportReport(pending.kind);
+          }}>{bt("modelExport.confirm")}</Button>
+        </div>
+      </section>
+    </ModalSurface>}
     {operation.state ? <div className="schema-report-result">
-      <OperationFeedback label={bt("business.hTMLExport")} state={operation.state} onRetry={() => void exportReport(format)} retryLabel={format === "viewer" ? bt("business.retryViewerExport") : bt("business.retryReportExport")} retryDisabled={!semantics} onDismiss={operation.dismiss} dismissLabel="Dismiss report export result" />
+      <OperationFeedback label={bt("business.hTMLExport")} state={operation.state} onRetry={() => requestExport(format)} retryLabel={format === "viewer" ? bt("business.retryViewerExport") : bt("business.retryReportExport")} retryDisabled={!semantics} onDismiss={operation.dismiss} dismissLabel="Dismiss report export result" />
     </div> : null}
   </div>;
 }

@@ -122,7 +122,7 @@ describe("canvas toolbar", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Inferred relationships" }));
     expect(physical).toBeChecked();
     expect(logical).toBeChecked();
-    physical.focus(); screen.getByRole("button", { name: "View all" }).focus();
+    physical.focus(); screen.getByRole("button", { name: "Exit focus and fit view" }).focus();
     expect(screen.getByRole("group", { name: "Relationships" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Manage relationships" })).toBeVisible();
     physical.focus(); fireEvent.keyDown(physical, { key: "Escape" });
@@ -137,7 +137,7 @@ describe("canvas toolbar", () => {
   it("runs view, layout and relationship management actions and closes the panel", () => {
     const onManage = vi.fn(), onViewAll = vi.fn(), onAutoLayout = vi.fn();
     render(<Fixture onManage={onManage} onViewAll={onViewAll} onAutoLayout={onAutoLayout} />);
-    fireEvent.click(canvasToolButton("View all"));
+    fireEvent.click(canvasToolButton("Exit focus and fit view"));
     fireEvent.click(canvasToolButton("Auto layout"));
     fireEvent.click(canvasToolButton("Manage relationships"));
     expect(onManage).toHaveBeenCalledOnce(); expect(onViewAll).toHaveBeenCalledOnce(); expect(onAutoLayout).toHaveBeenCalledOnce();

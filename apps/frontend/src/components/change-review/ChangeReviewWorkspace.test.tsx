@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChangeReviewWorkspace } from "./ChangeReviewWorkspace";
 import type { NodalStudioPlatform } from "../../platform";
@@ -20,6 +20,15 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 describe("current change review", () => {
+  it("keeps local review available while live capture is disabled", async () => {
+    const platform: NodalStudioPlatform = new WebPlatform();
+    const load = vi.spyOn(platform, "getChangeReview").mockResolvedValue({ ...base, coverage: "captureFailed" });
+    render(<ChangeReviewWorkspace platform={platform} sourceId="source" revision="1" onChanged={vi.fn()} onLocate={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Retry capture" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Refresh database" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reload review" }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+  });
   it("points to structure changes when the business impact view is empty", async () => {
     const { load, save } = setup({ ...base, impactCount: 0, structureCount: 1, total: 0, items: [] });
     expect(await screen.findByText("No business impact items in this round.")).toBeVisible();
@@ -84,7 +93,7 @@ describe("current change review", () => {
   });
   it("previews only explicitly selected structure keys and clears selection on page change", async () => {
     const { load, save } = setup(); await screen.findByText("app.payments", { selector: "h3" });
-    const structure = { ...item, key: "structure:1", title: "added_column", kind: "structure", actions: ["seen", "defer"] };
+    const structure = { ...item, key: "structure:1", title: "added_column", kind: "structure", risk: "low" as const, actions: ["seen", "defer"] };
     load.mockResolvedValue({ ...base, items: [structure], structureCount: 51, total: 51, nextCursor: "more", pendingCount: 52 });
     fireEvent.click(screen.getByRole("button", { name: "All structure changes (0)" }));
     await screen.findByLabelText("Select added_column");
@@ -136,4 +145,109 @@ describe("current change review", () => {
     expect(await screen.findByText("app.payments", { selector: "h3" })).toBeVisible();
   });
 
+
+  it("scopes reasons to the selected item, comparison evidence and restart separately", async () => {
+    const second = { ...item, key: "other", title: "app.orders" };
+    const { load } = setup();
+    const reason = "Reason for deferral, archival or accepted limitation";
+    fireEvent.change(await screen.findByLabelText(reason), { target: { value: "Only for payments" } });
+    load.mockResolvedValue({ ...base, items: [second] });
+    fireEvent.change(screen.getByLabelText("Find an item"), { target: { value: "orders" } });
+    await screen.findByText(second.title, { selector: "h3" });
+    expect(screen.getByLabelText(reason)).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Defer" })).toBeDisabled();
+    expect(screen.getByLabelText("Reason")).toHaveValue("");
+    load.mockResolvedValue(base);
+    fireEvent.change(screen.getByLabelText("Find an item"), { target: { value: "" } });
+    expect(await screen.findByLabelText(reason)).toHaveValue("Only for payments");
+    load.mockResolvedValue({ ...base, revision: "v2", items: [{ ...item, evidence: "e2" }] });
+    fireEvent.click(screen.getByRole("button", { name: "Reload review" }));
+    await waitFor(() => expect(screen.getByLabelText(reason)).toHaveValue(""));
+  });
+
+  it("distinguishes same-name foreign keys and excludes high-risk operations from batch decisions", async () => {
+    const make = (key: string, operationType: "dropForeignKey" | "addForeignKey", risk: "high" | "low") => ({
+      ...item, key, title: "app.orders.owner_fk", kind: "structure", operationType, reason: operationType,
+      before: null, after: null, risk, actions: ["seen", "defer"],
+    });
+    const { load, save } = setup();
+    await screen.findByText("app.payments", { selector: "h3" });
+    load.mockResolvedValue({ ...base, items: [make("removed", "dropForeignKey", "high"),
+      make("new", "addForeignKey", "high"), { ...make("extra", "addForeignKey", "low"), title: "app.orders.extra" }],
+      structureCount: 3, total: 3, pendingCount: 3, structureRiskSummary: {high:2,medium:0,low:1,informational:0} });
+    fireEvent.click(screen.getByRole("button", { name: "All structure changes (0)" }));
+    const list = within(await screen.findByRole("complementary", { name: "Review items" }));
+    expect(list.getByText("Drop foreign key")).toBeVisible();
+    expect(list.getAllByText("Add foreign key")).toHaveLength(2);
+    expect(list.getAllByRole("checkbox")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Select this page" }));
+    fireEvent.click(screen.getByRole("button", { name: "Mark selected structure reviewed (1)" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("app.orders.extra");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("owner_fk");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm decision" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ itemKeys: ["extra"] }), expect.anything()));
+  });
+
+  it("binds filters to the server request and moves to the next unhandled item after review", async () => {
+    const { load, save } = setup();
+    const structure = { ...item, kind: "structure", title: "app.orders.status", key: "field", risk: "high" as const,
+      operationType: "alterColumn" as const, reason: "alterColumn", before: { defaultValue: "0" }, after: { defaultValue: "1" }, actions: ["seen", "defer"] };
+    const second = { ...structure, key: "second", title: "app.orders.active" };
+    const round = { ...base, items: [structure, second], structureCount: 2, impactCount: 0, pendingCount: 2, total: 2 };
+    await screen.findByText("app.payments", { selector: "h3" });
+    load.mockResolvedValue(round);
+    fireEvent.click(screen.getByRole("button", { name: "All structure changes (0)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "High risk" }));
+    await waitFor(() => expect(load).toHaveBeenLastCalledWith("source", expect.objectContaining({ risk: "high", cursor: undefined })));
+    expect(await screen.findByText("app.orders.status", { selector: "h3" })).toBeVisible();
+    save.mockResolvedValue({ ...round, revision: "v2", pendingCount: 1, items: [{ ...structure, status: "resolved" }, second] });
+    fireEvent.click(screen.getByRole("button", { name: "Mark reviewed" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("app.orders.status");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm decision" }));
+    await screen.findByText("app.orders.active", { selector: "h3" });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ action: "seen", itemKey: "field" }), expect.objectContaining({ risk: "high" }));
+    fireEvent.click(screen.getByRole("button", { name: "Deferred" }));
+    await waitFor(() => expect(load).toHaveBeenLastCalledWith("source", expect.objectContaining({status: "deferred", risk: undefined})));
+  });
+
+  it("invalidates an open confirmation when refreshed evidence changes under it", async () => {
+    const { load, save } = setup();
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm this description" }));
+    load.mockResolvedValue({ ...base, revision: "v2", items: [{ ...item, evidence: "different" }] });
+    fireEvent.click(screen.getByRole("button", { name: "Reload review" }));
+    expect(await screen.findByText(/Evidence changed/)).toBeVisible();
+    const confirm = screen.getByRole("button", { name: "Confirm decision" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("shows a missing column in a read-only baseline and keeps the current draft", async () => {
+    const { load, save } = setup();
+    await screen.findByText("app.payments", { selector: "h3" });
+    load.mockResolvedValue({ ...base, items: [{ ...item, kind: "structure", key: "old-field", operationType: "dropColumn",
+      reason: "dropColumn", title: "app.orders.status", object: { kind: "column", schema: "app.orders", name: "status" },
+      before: { formattedType: "varchar(24)" }, after: null, risk: "high", actions: ["seen", "defer"] }] });
+    fireEvent.click(screen.getByRole("button", { name: "All structure changes (0)" }));
+    const note = await screen.findByLabelText(/Reason for deferral/);
+    fireEvent.change(note, { target: { value: "Check old reports" } });
+    expect(screen.queryByRole("button", { name: "Locate in model" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View baseline definition" }));
+    const dialog = screen.getByRole("dialog", { name: /Read-only/ });
+    expect(dialog).toHaveTextContent("varchar(24)");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back to review" }));
+    expect(note).toHaveValue("Check old reports");
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("requires capture coverage to start, restart or complete a review", async () => {
+    const { load, save } = setup({ ...base, initialized: false, coverage: "legacyCoverageUnknown", blockedCoverage: true });
+    expect(await screen.findByRole("button", { name: "Establish starting point" })).toBeDisabled();
+    load.mockResolvedValue({ ...base, items: [], pendingCount: 0, coverage: "captureFailed", blockedCoverage: true });
+    fireEvent.click(screen.getByRole("button", { name: "Reload review" }));
+    expect(await screen.findByRole("button", { name: "Complete this round" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New project" } });
+    expect(screen.getByRole("button", { name: "Restart comparison" })).toBeDisabled();
+    expect(save).not.toHaveBeenCalled();
+  });
 });

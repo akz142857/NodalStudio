@@ -48,8 +48,10 @@ pub async fn list_relationship_batches(
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_field_names)] // Matches the source, snapshot and batch IDs in IPC.
 pub struct UndoInput {
     source_id: Uuid,
+    snapshot_id: Uuid,
     batch_id: Uuid,
 }
 #[tauri::command]
@@ -59,7 +61,7 @@ pub async fn undo_relationship_batch(
 ) -> Result<ReviewBatch, String> {
     state
         .store
-        .undo_relationship_batch(input.source_id, input.batch_id)
+        .undo_relationship_batch(input.source_id, input.batch_id, input.snapshot_id)
         .await
         .map_err(review_error)
 }
