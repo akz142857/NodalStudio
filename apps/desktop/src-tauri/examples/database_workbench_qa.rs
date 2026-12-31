@@ -1,9 +1,8 @@
 //! Local acceptance only. Use Scripts/database-native/run.py to build and launch.
 #[cfg(debug_assertions)]
-fn main() {
-    let config: serde_json::Value =
-        serde_json::from_str(option_env!("TAURI_CONFIG").expect("run the Database QA runner"))
-            .expect("QA configuration");
+fn main() -> Result<(), &'static str> {
+    let raw_config = option_env!("TAURI_CONFIG").ok_or("run the Database QA runner")?;
+    let config: serde_json::Value = serde_json::from_str(raw_config).expect("QA configuration");
     assert_eq!(
         config["identifier"],
         "com.claycosmos.nodalstudio.database-qa"
@@ -12,6 +11,7 @@ fn main() {
     assert_eq!(std::env::var("NODAL_DATABASE_QA").as_deref(), Ok("1"));
     keyring::set_default_credential_builder(Box::<memory::TestKeyring>::default());
     nodalstudio_desktop_lib::run();
+    Ok(())
 }
 
 // A profile is reopened through a fresh Entry on every query. Keep the mock
