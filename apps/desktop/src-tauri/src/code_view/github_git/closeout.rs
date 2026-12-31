@@ -1369,8 +1369,10 @@ mod tests {
             inspect(&root, &request, &merged, &activity).await.worktree,
             Availability::Dirty
         );
-        fs::write(path.join("example"), "a\n").unwrap();
+        // Restore Git's checkout bytes, including CRLF when core.autocrlf is enabled.
+        run(&path, &["restore", "--worktree", "--", "example"]);
         let fresh = inspect(&root, &request, &merged, &activity).await;
+        assert_eq!(fresh, clean);
         execute(&root, &request, &fresh, Action::Worktree)
             .await
             .unwrap();
