@@ -119,8 +119,8 @@ function makeStatusSnapshot(
     checks: [
       {
         name: "CI / test",
-        status: "in_progress",
-        conclusion: null,
+        status: overrides.checkState === "success" ? "completed" : "in_progress",
+        conclusion: overrides.checkState === "success" ? "success" : null,
         detailsUrl: "https://github.com/acme/nodal/runs/1",
       },
     ],
@@ -430,6 +430,31 @@ describe("delta-store", () => {
     expect(useGitHubSyncStore.getState().deltasByScope[scopeKey]).toBeUndefined();
   });
 
+  it("isolates live CI evidence and deltas by account, including the automatic account", () => {
+    const store = useGitHubSyncStore.getState();
+    const row = makeTaskItem();
+    const status = makeStatusSnapshot({ checkState: "success", checksVerified: true, fromCache: true });
+    for (const accountId of ["one", "two", null]) {
+      store.recordTaskListSnapshot(accountId ?? "auto", [row], { accountId });
+    }
+    const fill = (snapshot: GitHubTaskStatusSnapshot) =>
+      store.backfillTaskStatus("github.com", "acme", "nodal", snapshot, undefined, "one");
+    const lookup = (accountId?: string) =>
+      mergeLiveStatusIntoItems([row], useGitHubSyncStore.getState().liveStatusByItem, accountId)[0].checkState;
+    fill(status);
+    expect(lookup("one")).toBe("success");
+    expect(lookup("two")).toBeNull();
+    expect(lookup()).toBeNull();
+    expect(Object.keys(useGitHubSyncStore.getState().deltasByScope)).toEqual(["one"]);
+    fill({ ...status, checksVerified: false }); // A slower cache seed from another view.
+    expect(lookup("one")).toBe("success");
+    fill({ ...status, checksVerified: false, checksError: "network::partial", fromCache: false });
+    expect(lookup("one")).toBe("unknown");
+    expect(useGitHubSyncStore.getState().deltasByScope.one?.["github.com/acme/nodal#pr:42"]).toBeUndefined();
+    fill({ ...status, fromCache: false, checks: [{ ...status.checks[0], conclusion: "skipped" }] });
+    expect(lookup("one")).not.toBe("success");
+  });
+
   it("propagates backfilled CI and merged status into list deltas and merges into REST items", () => {
     const scopeKey = "github.com/acme/nodal|needs_action";
     const pr42 = makeTaskItem({
@@ -633,6 +658,26 @@ describe("hooks", () => {
     expect(result.current.parsedError).toBeNull();
   });
 
+  it("keeps cached check links but shows a pass only after detail revalidation", async () => {
+    const cached: GitHubTaskDetail = {
+      item: makeTaskItem({ checkState: "success" }),
+      checks: makeStatusSnapshot({ checkState: "success" }).checks,
+      comments: [], hasHiddenHtmlComments: false, linkedPrs: [], body: "",
+      fetchedAt: "2026-12-06T12:05:01Z", fromCache: true,
+    };
+    const network = createDeferred<GitHubTaskDetail>();
+    mockGithubGetTaskDetail.mockImplementation(input => input.cacheOnly ? Promise.resolve(cached) : network.promise);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useGitHubTaskDetailSync({
+      host: "github.com", owner: "acme", repo: "nodal", kind: "pr", number: 42,
+    }), { wrapper: createWrapper(queryClient) });
+    await waitFor(() => expect(result.current.data?.item.checkState).toBe("unknown"));
+    expect(result.current.data?.checks).toEqual([{ ...cached.checks[0], conclusion: null }]);
+    network.resolve(cached); // 304 after revalidating each page.
+    await waitFor(() => expect(result.current.data?.item.checkState).toBe("success"));
+    expect(result.current.data?.checks[0]?.conclusion).toBe("success");
+  });
+
   it("useGitHubTaskDetailSync backfills CI status into list items and deltas", async () => {
     const restItem = makeTaskItem({ number: 42, checkState: null, headSha: "sha111" });
     mockGithubListTasks.mockImplementation((input) => {
@@ -713,6 +758,97 @@ describe("hooks", () => {
     await waitFor(() => expect(result.current.data?.mergeCommitSha).toBe("merged-sha"));
     await result.current.refreshNow();
     expect(mockGithubGetTaskStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cacheOnly: true }));
+  });
+
+  it("rechecks cold successes and never reuses a previous account's known head or checks", async () => {
+    const live = makeStatusSnapshot({ checkState: "success", checksSyncedAt: "2026-12-06T12:05:01Z", checksVerified: true });
+    const store = useGitHubSyncStore.getState();
+    store.backfillTaskStatus("github.com", "acme", "nodal", live, undefined, "first");
+    const seed = { ...live, fromCache: true, checksVerified: false };
+    store.backfillTaskStatus("github.com", "acme", "nodal", seed, undefined, "second");
+    mockGithubGetTaskStatus.mockResolvedValueOnce(live)
+      .mockResolvedValueOnce(makeStatusSnapshot({ checkState: null, checks: [], fromCache: true }))
+      .mockResolvedValueOnce(makeStatusSnapshot({ checkState: null, checks: [], checksVerified: true }));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result, rerender } = renderHook((accountId: string) => useGitHubTaskStatusSync({
+      host: "github.com", owner: "acme", repo: "nodal", kind: "pr", number: 42, accountId, seedFromCache: false,
+    }), { wrapper: createWrapper(queryClient), initialProps: "second" });
+    await waitFor(() => expect(result.current.data?.checkState).toBe("success"));
+    expect(mockGithubGetTaskStatus).toHaveBeenNthCalledWith(1, expect.objectContaining({ accountId: "second", includeChecks: true }));
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: githubKeys.repo("github.com", "acme", "nodal") });
+    });
+    await waitFor(() => expect(result.current.data?.fromCache).toBe(true));
+    expect(mockGithubGetTaskStatus).toHaveBeenNthCalledWith(2, expect.objectContaining({ accountId: "second", includeChecks: false }));
+    expect(result.current.data).toMatchObject({ checksSyncedAt: live.checksSyncedAt, checksVerified: true, checkState: "success" });
+    rerender("third");
+    await waitFor(() => expect(result.current.data?.checkState).toBeNull());
+    expect(mockGithubGetTaskStatus).toHaveBeenNthCalledWith(3, expect.objectContaining({ accountId: "third", includeChecks: true, knownHeadSha: null }));
+    expect(result.current.data?.checks).toEqual([]);
+  });
+
+  it.each(["detail", "poll"])("rejects late %s success after a newer full request found failure on the same head", async first => {
+    const target = { host: "github.com", owner: "acme", repo: "nodal", kind: "pr" as const, number: 42, accountId: "alice", seedFromCache: false };
+    const key = "github.com/acme/nodal#pr:42";
+    useGitHubSyncStore.getState().recordTaskListSnapshot("scope", [makeTaskItem()], { accountId: target.accountId });
+    const detailRequest = createDeferred<GitHubTaskDetail>();
+    const pollRequest = createDeferred<GitHubTaskStatusSnapshot>();
+    mockGithubGetTaskDetail.mockReturnValueOnce(detailRequest.promise);
+    mockGithubGetTaskStatus.mockReturnValueOnce(pollRequest.promise);
+    const wrapper = createWrapper(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+    const openDetail = () => renderHook(() => useGitHubTaskDetailSync(target), { wrapper }).result;
+    const openPoll = () => renderHook(() => useGitHubTaskStatusSync({ ...target, pollChecks: true }), { wrapper }).result;
+    const slowDetail = first === "detail" ? openDetail() : undefined;
+    const poll = openPoll();
+    const detail = slowDetail ?? openDetail();
+    expect(mockGithubGetTaskStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ includeChecks: true }));
+    const passed = makeStatusSnapshot({ checkState: "success", checksVerified: true });
+    const failed = makeStatusSnapshot({
+      checkState: "failure", checksVerified: true,
+      checks: [{ name: "CI", status: "completed", conclusion: "failure", detailsUrl: null }],
+    });
+    const resolveDetail = (status: GitHubTaskStatusSnapshot) => detailRequest.resolve({
+      item: makeTaskItem({ checkState: status.checkState, updatedAt: status.updatedAt }),
+      body: "discussion", comments: [], hasHiddenHtmlComments: false, linkedPrs: [],
+      checks: status.checks, fetchedAt: status.fetchedAt, fromCache: false,
+    });
+    if (slowDetail) pollRequest.resolve(failed);
+    else resolveDetail(failed);
+    const delta = () => useGitHubSyncStore.getState().deltasByScope.scope?.[key]?.kind;
+    await waitFor(() => expect(delta()).toBe("ci_fail"));
+    if (slowDetail) resolveDetail(passed);
+    else pollRequest.resolve(passed);
+    await waitFor(() => {
+      expect(poll.current.data?.checkState).toBe("failure");
+      expect(detail.current.data?.item.checkState).toBe("failure");
+    });
+    expect(detail.current.data?.body).toBe("discussion");
+    expect(detail.current.data?.checks).toEqual(failed.checks);
+    expect(poll.current.data?.checks).toEqual(failed.checks);
+    expect(useGitHubSyncStore.getState().knownSnapshotsByScope.scope[key].checkState).toBe("failure");
+    expect(delta()).toBe("ci_fail");
+  });
+
+  it("does not replay a green result if another view finds a failure during a metadata refresh", async () => {
+    const store = useGitHubSyncStore.getState();
+    const passed = makeStatusSnapshot({ checkState: "success", checksVerified: true, checksSyncedAt: "2026-12-06T12:05:01Z" });
+    store.backfillTaskStatus("github.com", "acme", "nodal", passed);
+    const pending = createDeferred<GitHubTaskStatusSnapshot>();
+    mockGithubGetTaskStatus.mockReturnValueOnce(pending.promise);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useGitHubTaskStatusSync({
+      host: "github.com", owner: "acme", repo: "nodal", kind: "pr", number: 42, seedFromCache: false,
+    }), { wrapper: createWrapper(queryClient) });
+    await waitFor(() => expect(mockGithubGetTaskStatus).toHaveBeenCalledWith(expect.objectContaining({ includeChecks: false })));
+    const failed = makeStatusSnapshot({
+      checkState: "failure", checksVerified: true, checksSyncedAt: "2026-12-06T12:06:01Z",
+      checks: [{ name: "CI", status: "completed", conclusion: "failure", detailsUrl: null }],
+    });
+    store.backfillTaskStatus("github.com", "acme", "nodal", failed);
+    pending.resolve(makeStatusSnapshot({ checkState: null, checks: [], fromCache: true }));
+    await waitFor(() => expect(result.current.data).toMatchObject({
+      checkState: "failure", checks: failed.checks, checksSyncedAt: failed.checksSyncedAt,
+    }));
   });
 
   it("useGitHubTaskStatusSync sends includeChecks: true while pending, then false once settled", async () => {
@@ -843,7 +979,7 @@ describe("hooks", () => {
     });
     await refresh();
     await waitFor(() => expect(result.current.data?.checksError).toContain("One check source failed"));
-    expect(result.current.data).toMatchObject({ checksSyncedAt: checkedAt, checkState: "success", checks: successful.checks });
+    expect(result.current.data).toMatchObject({ checksSyncedAt: checkedAt, checkState: "unknown", checksVerified: false, checks: successful.checks });
     await refresh();
     await waitFor(() => expect(result.current.data?.checkState).toBe("pending"));
     expect(result.current.data?.checksError).toBeUndefined();

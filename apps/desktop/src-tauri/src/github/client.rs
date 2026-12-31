@@ -22,8 +22,12 @@ use super::{
     },
 };
 
-#[path = "client/packaging.rs"]
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) mod closeout;
+#[path = "client/diagnostics.rs"]
+pub(super) mod diagnostics;
 pub(super) mod packaging;
+pub(super) mod reviews;
 
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -165,6 +169,16 @@ struct PrChecks {
     items: Vec<GitHubCheckItem>,
     from_cache: bool,
     error: Option<String>,
+}
+
+impl PrChecks {
+    fn summary(&self) -> Option<String> {
+        if self.error.is_some() {
+            Some("unknown".into())
+        } else {
+            summarize_check_state(&self.items)
+        }
+    }
 }
 
 /// HTTPS client wrapper for GitHub REST API and Device-Flow `OAuth` endpoints.
@@ -598,6 +612,7 @@ impl<'a> GitHubClient<'a> {
             let mut all_from_cache = true;
             let mut items = Vec::new();
             let mut page = 1;
+            let mut expected = None;
             loop {
                 let url = self.build_api_url(host, &path, &query)?;
                 let response = self
@@ -605,17 +620,42 @@ impl<'a> GitHubClient<'a> {
                     .await?;
                 all_from_cache &= response.from_cache;
                 let mut value = response.value;
+                if let Some(total) = value.get("total_count").and_then(Value::as_u64)
+                    && expected.replace(total).is_some_and(|old| old != total)
+                {
+                    return Err(github_err(
+                        ERR_NETWORK,
+                        "CI changed while loading. Refresh the PR.",
+                    ));
+                }
                 let entries = value
                     .get_mut(key)
                     .and_then(Value::as_array_mut)
                     .ok_or_else(|| {
                         github_err(ERR_NETWORK, "GitHub returned an invalid CI response.")
                     })?;
+                if items.len() + entries.len() > 2000
+                    || entries.iter().any(|row| {
+                        let name = if key == "statuses" { "context" } else { "name" };
+                        row.get(name)
+                            .and_then(Value::as_str)
+                            .is_none_or(|name| name.trim().is_empty())
+                            || row
+                                .get("head_sha")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sha| sha != head_sha)
+                    })
+                {
+                    return Err(github_err(
+                        ERR_NETWORK,
+                        "Incomplete CI results. Check the PR on GitHub.",
+                    ));
+                }
                 items.append(entries);
                 let Some(next) = response.next_page else {
                     break;
                 };
-                if next <= page {
+                if next <= page || next > 20 {
                     return Err(github_err(
                         ERR_NETWORK,
                         "GitHub returned invalid CI pagination.",
@@ -624,6 +664,12 @@ impl<'a> GitHubClient<'a> {
                 page = next;
                 query.retain(|(key, _)| *key != "page");
                 query.push(("page", page.to_string()));
+            }
+            if expected.is_some_and(|total| total != items.len() as u64) {
+                return Err(github_err(
+                    ERR_NETWORK,
+                    "Incomplete CI pagination. Refresh the PR.",
+                ));
             }
             let payload = Value::Object(serde_json::Map::from_iter([(
                 key.to_owned(),
@@ -726,8 +772,8 @@ impl<'a> GitHubClient<'a> {
                 )
                 .await;
             all_from_cache = all_from_cache && fetched_checks.from_cache;
+            item.check_state = fetched_checks.summary();
             checks = fetched_checks.items;
-            item.check_state = summarize_check_state(&checks);
         }
 
         comments.sort_by(|a, b| {
@@ -737,6 +783,7 @@ impl<'a> GitHubClient<'a> {
         });
 
         Ok(GitHubTaskDetail {
+            account_id: account_id.to_owned(),
             item,
             body,
             has_hidden_html_comments: body_hidden_comments,
@@ -811,6 +858,7 @@ impl<'a> GitHubClient<'a> {
         });
 
         Ok(GitHubTaskDetail {
+            account_id: account_id.to_owned(),
             item,
             body,
             has_hidden_html_comments: body_hidden_comments,
@@ -939,9 +987,9 @@ impl<'a> GitHubClient<'a> {
                 )
                 .await;
             all_from_cache = all_from_cache && fetched.from_cache;
+            item.check_state = fetched.summary();
             checks_error = fetched.error;
             checks = fetched.items;
-            item.check_state = summarize_check_state(&checks);
             if checks_error.is_none() && cache_mode != CacheFetchMode::CacheOnly {
                 checks_synced_at = Some(Utc::now().to_rfc3339());
             }
@@ -972,6 +1020,11 @@ impl<'a> GitHubClient<'a> {
             assignees: item.assignees,
             requested_reviewers: item.requested_reviewers,
             check_state: item.check_state,
+            // CacheOnly never contacts GitHub. Normal mode either receives a
+            // live response or revalidates EACH cached page with HTTP 304.
+            checks_verified: (params.kind == GitHubTaskKind::Pr
+                && (params.include_checks || !checks.is_empty() || checks_error.is_some()))
+            .then_some(checks_synced_at.is_some()),
             checks,
             checks_error,
             checks_synced_at,
@@ -2385,6 +2438,8 @@ fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
             .to_owned();
         let rank = (id, started_at.max(completed_at.clone()), completed_at);
         let item = GitHubCheckItem {
+            run_id: (id != 0).then(|| id.to_string()),
+            status_id: None,
             name: name.to_owned(),
             status: run
                 .get("status")
@@ -2436,6 +2491,11 @@ fn parse_commit_statuses(value: &Value) -> Vec<GitHubCheckItem> {
             _ => ("in_progress".to_owned(), None),
         };
         out.push(GitHubCheckItem {
+            run_id: None,
+            status_id: st
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(|id| id.to_string()),
             name: name.to_owned(),
             status,
             conclusion,
@@ -2452,31 +2512,45 @@ fn summarize_check_state(checks: &[GitHubCheckItem]) -> Option<String> {
     if checks.is_empty() {
         return None;
     }
-    if checks.iter().any(|c| {
+    let any = |values: &[&str]| {
+        checks
+            .iter()
+            .any(|c| c.conclusion.as_deref().is_some_and(|v| values.contains(&v)))
+    };
+    let state = if any(&[
+        "failure",
+        "error",
+        "timed_out",
+        "action_required",
+        "startup_failure",
+        "stale",
+    ]) {
+        "failure"
+    } else if any(&["cancelled"]) {
+        "cancelled"
+    } else if checks.iter().any(|c| {
         matches!(
-            c.conclusion.as_deref(),
-            Some(
-                "failure"
-                    | "timed_out"
-                    | "cancelled"
-                    | "action_required"
-                    | "startup_failure"
-                    | "stale"
-            )
+            c.status.as_str(),
+            "queued" | "in_progress" | "pending" | "waiting" | "requested"
         )
     }) {
-        return Some("failure".to_owned());
-    }
-    if checks.iter().any(|c| {
+        "pending"
+    } else if checks.iter().any(|c| {
         c.status != "completed"
             || !matches!(
                 c.conclusion.as_deref(),
                 Some("success" | "neutral" | "skipped")
             )
     }) {
-        return Some("pending".to_owned());
-    }
-    Some("success".to_owned())
+        "unknown"
+    } else if any(&["skipped"]) {
+        "skipped"
+    } else if any(&["neutral"]) {
+        "neutral"
+    } else {
+        "success"
+    };
+    Some(state.to_owned())
 }
 
 fn issue_belongs_to_repo(issue: &Value, owner: &str, repo: &str) -> bool {
@@ -2580,7 +2654,7 @@ mod tests {
     type MockHandler =
         Arc<dyn Fn(&str, &str, &str) -> (u16, Vec<(String, String)>, String) + Send + Sync>;
 
-    async fn spawn_mock_server(handler: MockHandler) -> String {
+    pub(super) async fn spawn_mock_server(handler: MockHandler) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -2626,6 +2700,25 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn never_labels_skips_or_unknown_conclusions_successful() {
+        for result in ["neutral", "skipped", "cancelled", "success", "new_result"] {
+            let checks = parse_check_runs(&json!({"check_runs": [
+                {"id":9, "name":"build", "status":"completed", "check_suite":{"id":1}, "conclusion":"success"},
+                {"id":10, "name":"build", "status":"completed", "check_suite":{"id":2}, "conclusion":result},
+            ]}));
+            assert_eq!(checks.len(), 2);
+            assert_eq!(
+                summarize_check_state(&checks).as_deref(),
+                Some(if result == "new_result" {
+                    "unknown"
+                } else {
+                    result
+                })
+            );
+        }
     }
 
     #[tokio::test]
@@ -2684,6 +2777,9 @@ mod tests {
             .await
             .unwrap();
         assert!(partial.merge_confirmed);
+        assert_eq!(complete.checks_verified, Some(true));
+        assert_eq!(partial.checks_verified, Some(false));
+        assert_eq!(partial.check_state.as_deref(), Some("unknown"));
         assert!(partial.checks_synced_at.is_none());
         assert!(partial.checks_error.unwrap().starts_with("forbidden::"));
     }
@@ -3074,6 +3170,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(qualified_same_err.starts_with("validation::"));
+    }
+
+    #[tokio::test]
+    async fn conditional_check_pages_are_live_only_after_online_verification() {
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&conditional);
+        let base = spawn_mock_server(Arc::new(move |_, path, request| {
+            let mut headers = vec![];
+            let data = if path.starts_with("/repos/org/app/pulls/9") {
+                json!({"number":9,"state":"open","head":{"sha":"abcdef12"},"title":"orders"})
+            } else if path.contains("/check-runs") {
+                if request.to_ascii_lowercase().contains("if-none-match:") {
+                    hits.fetch_add(1,Ordering::SeqCst);
+                    return (304,headers,String::new());
+                }
+                headers.push(("ETag".to_owned(), "v1".to_owned()));
+                json!({"total_count":1,"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]})
+            } else {
+                json!({"statuses":[]})
+            };
+            (200,headers,data.to_string())
+        })).await;
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::with_base_overrides(&http, &base, &base);
+        let token = Zeroizing::new("test".to_owned());
+        for cache_only in [false, false, true] {
+            let params = TaskStatusParams {
+                host: "github.com".into(),
+                owner: "org".into(),
+                repo: "app".into(),
+                kind: GitHubTaskKind::Pr,
+                number: 9,
+                known_head_sha: None,
+                include_checks: true,
+                force_refresh: false,
+                cache_only,
+            };
+            let snapshot = client
+                .get_task_status(&state, "account", &token, &params)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.checks_verified, Some(!cache_only));
+            assert_eq!(snapshot.checks_synced_at.is_some(), !cache_only);
+        }
+        assert_eq!(conditional.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

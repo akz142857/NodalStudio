@@ -61,7 +61,7 @@ it("shows that a different PR head requires verification even when its CI passed
 });
 
 it("shows a verified PR with passing checks as awaiting merge after it leaves draft", () => {
-  status({ isDraft: false });
+  status({ isDraft: false, checks: [{ name: "test", status: "completed", conclusion: "success", detailsUrl: null }] });
   render(<PipelinePullRequest task={task} verification={verification} offline={false} />);
   expect(screen.getByText("Awaiting merge")).toBeVisible();
   expect(updateAgentPipeline).not.toHaveBeenCalled();
@@ -125,7 +125,7 @@ it("keeps previously observed checks visible without reporting readiness when on
 
 it("allows rework from a live conditional check response that reuses the cached payload", () => {
   const failedCheck = { name: "test", status: "completed", conclusion: "failure", detailsUrl: null };
-  status({ fromCache: true, checkState: "failure", checks: [failedCheck] });
+  status({ fromCache: true, checksVerified: true, checkState: "failure", checks: [failedCheck] });
   render(<PipelinePullRequest task={task} verification={verification} offline={false} onRework={vi.fn()} />);
   expect(screen.getByRole("button", { name: "Revise after CI failure" })).toBeVisible();
 });

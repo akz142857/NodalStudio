@@ -68,6 +68,8 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   // Read-only GitHub queries.
   "github_get_repo_binding",
   "github_get_packaging_status",
+  "github_diagnose_check",
+  "github_review_snapshot",
   "github_get_task_detail",
   "github_get_task_status",
   "github_list_accounts",

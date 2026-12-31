@@ -1,10 +1,11 @@
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import {
-  normalizeGitHubCheckTone,
+
   useGitHubTaskStatusSync,
   useOptionalQueryClient,
 } from "../../lib/github-sync";
+import { checkResult } from "../../lib/github-sync/checks";
 import { isGitHubDesktopAvailable } from "../../platform/github";
 import { sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import { ActionIcon } from "../ActionIcon";
@@ -30,6 +31,7 @@ export function ActiveTaskBar() {
   const optionalQueryClient = useOptionalQueryClient();
   const {
     data: liveStatus,
+    error: statusError,
     isFetching: statusFetching,
     refreshNow: refreshStatusNow,
   } = useGitHubTaskStatusSync({
@@ -40,6 +42,7 @@ export function ActiveTaskBar() {
     number: ref?.number,
     enabled: Boolean(ref && isGitHubDesktopAvailable() && optionalQueryClient),
     visible: true,
+    pollChecks: ref?.kind === "pr",
   });
 
   if (!activeTask || !ref) {
@@ -60,16 +63,13 @@ export function ActiveTaskBar() {
     liveStatus?.state === "merged" || liveStatus?.state === "closed"
       ? liveStatus.state
       : null;
-  const liveCiTone =
-    ref.kind === "pr" ? normalizeGitHubCheckTone(liveStatus?.checkState ?? null) : null;
-  const liveCiLabel =
-    liveCiTone === "success"
-      ? t("activeTask.ciPassing")
-      : liveCiTone === "failure"
-        ? t("activeTask.ciFailing")
-        : liveCiTone === "pending"
-          ? t("activeTask.ciPending")
-          : null;
+  const result = ref.kind === "pr" && liveStatus?.headSha && !statusError
+    ? checkResult(liveStatus, ref.number, liveStatus.headSha) : null;
+  const liveCiTone = result === "passed" ? "success" : result === "failed" ? "failure" : result;
+  const liveCiLabel = liveCiTone === "success" ? t("activeTask.ciPassing")
+    : liveCiTone === "failure" ? t("activeTask.ciFailing")
+    : liveCiTone === "pending" ? t("activeTask.ciPending")
+    : liveCiTone ? t(`codeDelivery.ci.${liveCiTone}`) : null;
 
   return (
     <div
@@ -103,7 +103,7 @@ export function ActiveTaskBar() {
             )}
           </span>
         )}
-        {liveCiTone && liveCiTone !== "unknown" && liveCiLabel && (
+        {liveCiTone && liveCiLabel && (
           <button
             type="button"
             className="active-task-bar-ci-pill"

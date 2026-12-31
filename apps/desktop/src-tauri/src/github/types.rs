@@ -139,6 +139,10 @@ pub struct GitHubCommentItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubCheckItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_id: Option<String>,
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
@@ -148,6 +152,8 @@ pub struct GitHubCheckItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubTaskDetail {
+    #[serde(default)]
+    pub account_id: String,
     pub item: GitHubTaskItem,
     pub body: String,
     pub has_hidden_html_comments: bool,
@@ -174,6 +180,9 @@ pub struct GitHubTaskStatusSnapshot {
     pub checks_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_synced_at: Option<String>,
+    /// Every CI source, including conditional responses, was verified online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_verified: Option<bool>,
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_commit_sha: Option<String>,
@@ -564,6 +573,8 @@ mod tests {
             requested_reviewers: vec!["alice".into()],
             check_state: Some("pending".into()),
             checks: vec![GitHubCheckItem {
+                run_id: None,
+                status_id: None,
                 name: "ci".into(),
                 status: "in_progress".into(),
                 conclusion: None,
@@ -571,6 +582,7 @@ mod tests {
             }],
             checks_error: None,
             checks_synced_at: None,
+            checks_verified: None,
             head_sha: Some("deadbeef".into()),
             merge_commit_sha: None,
             base_branch: None,

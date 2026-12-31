@@ -10,12 +10,13 @@ import { CodeRecoveryCopy, flushCodeRecovery, pendingDraft, recoveryFailed, subs
 import { useCodeWorkGuard } from "./code-project-change";
 import type { CodeEditStore } from "./code-edit-store";
 
-export function useCodeProtection({ api, scope, projectId, drafts, store, failed, notice, closeSaved }: {
+export function useCodeProtection({ api, scope, projectId, drafts, store, failed, notice, closeSaved, pendingConflict }: {
   api: CodeReviewPlatform;
   scope: string;
   projectId?: string;
   drafts: ReadonlyMap<string, Draft>;
   store?: CodeEditStore;
+  pendingConflict?: boolean;
   failed: boolean;
   notice: (message: WorkspaceNotificationMessage) => void;
   closeSaved: (path: string) => void;
@@ -27,7 +28,7 @@ export function useCodeProtection({ api, scope, projectId, drafts, store, failed
   const savingRef = useRef(false);
   const mounted = useRef(false);
   const hasDrafts = Array.from(drafts.values()).some(pendingDraft);
-  const pending = hasDrafts || Boolean(store?.pending) || saving;
+  const pending = hasDrafts || Boolean(store?.pending) || saving || Boolean(pendingConflict);
   const warn = useEffectEvent(() => notice({ text: t("codeReview.edit.pending"), tone: "warning" }));
   const storageFailure = useSyncExternalStore(subscribeRecovery, recoveryFailed);
   const copies = useRef(new Map<string, CodeRecoveryCopy>());

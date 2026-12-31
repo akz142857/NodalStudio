@@ -224,6 +224,36 @@ impl LocalSnapshotStore {
         .await?)
     }
 
+    /// Clears only the checkout of the exact personal, completed task inspected
+    /// before PR cleanup. A concurrent task revision or rebind wins.
+    ///
+    /// # Errors
+    /// Returns an error if the conditional write fails.
+    pub async fn detach_completed_task_checkout(
+        &self,
+        repo_key: &str,
+        record_id: &str,
+        version: i64,
+        path: &str,
+    ) -> Result<bool, SnapshotStoreError> {
+        let result = sqlx::query(
+            "UPDATE workspace_records SET version=version+1, updated_at=?1,
+             payload_json=json_set(payload_json,'$.deviceWorktreePath',NULL,'$.updatedAt',?1)
+             WHERE id=?2 AND entity_type='agent_task' AND scope_key=?3 AND version=?4
+               AND workspace_id='personal' AND status='resolved' AND deleted_at IS NULL
+               AND json_extract(payload_json,'$.stage')='done'
+               AND json_extract(payload_json,'$.deviceWorktreePath')=?5",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(record_id)
+        .bind(repo_key)
+        .bind(version)
+        .bind(path)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Lists records in `workspace_records`, optionally filtered by `entity_type` and `scope_key`.
     ///
     /// # Errors
@@ -792,6 +822,43 @@ mod tests {
         );
         store.close().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closeout_detaches_only_the_exact_completed_checkout() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO workspace_records
+            (id,entity_type,scope_key,record_key,workspace_id,payload_json,status,version,created_at,updated_at)
+            VALUES('id','agent_task','repo','task','personal',
+                json_object('stage','done','deviceWorktreePath','/tree','goal','orders'),'resolved',4,'1','1')")
+            .execute(&store.pool).await.unwrap();
+        for (repo, version, path) in [
+            ("other", 4, "/tree"),
+            ("repo", 3, "/tree"),
+            ("repo", 4, "/different"),
+        ] {
+            assert!(
+                !store
+                    .detach_completed_task_checkout(repo, "id", version, path)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .detach_completed_task_checkout("repo", "id", 4, "/tree")
+                .await
+                .unwrap()
+        );
+        let json = store
+            .agent_task_payload("repo", "task", true)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(saved["deviceWorktreePath"].is_null());
+        assert_eq!(saved["goal"], "orders");
+        assert_eq!(saved["stage"], "done");
     }
 
     #[tokio::test]

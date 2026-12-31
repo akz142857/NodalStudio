@@ -2586,6 +2586,25 @@ impl LocalSnapshotStore {
         Ok(run.is_some())
     }
 
+    /// Lists paths protected against removal without loading command output or history.
+    ///
+    /// # Errors
+    /// Returns an error if the current pipeline occupancy cannot be established.
+    pub async fn occupied_pipeline_checkouts(
+        &self,
+        repo_key: &str,
+    ) -> Result<Vec<String>, SnapshotStoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT plan.worktree_path FROM local_pipeline_plans plan
+             JOIN local_pipeline_runs run USING (plan_id,plan_version)
+             WHERE plan.repo_key=? AND (run.state IN ('running','claimed','queued','awaiting_approval')
+               OR (run.state='interrupted' AND run.recovered_at_ms IS NULL))",
+        )
+        .bind(repo_key)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Fetches plans, runs and the newest event suffix at one `SQLite` read snapshot.
     /// Execution configuration is private and not needed for the board.
     ///
@@ -4389,6 +4408,43 @@ mod tests {
         assert_eq!(store.pipeline_policy("a").await.unwrap().revision, 2);
         assert!(store.set_pipeline_policy("a", &old).await.is_err());
     }
+    #[tokio::test]
+    async fn closeout_keeps_pending_pipeline_worktrees_reserved_until_cancelled() {
+        let store = l4_store_with_test_and_review().await;
+        assert_eq!(
+            store
+                .occupied_pipeline_checkouts("repo")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .occupied_pipeline_checkouts("other")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let _claimed = claim(&store, "claude_code").await.unwrap();
+        assert_eq!(
+            store
+                .occupied_pipeline_checkouts("repo")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store.cancel_pipeline_task("repo", "plan", 1).await.unwrap());
+        assert!(
+            store
+                .occupied_pipeline_checkouts("repo")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn task_stop_fences_claim_recovery_and_remaining_branches() {
         let store = l4_store_with_test_and_review().await;

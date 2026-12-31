@@ -392,6 +392,20 @@ export interface CodeWorkspaceChangeEvent {
   worktreesChanged: boolean;
 }
 
+export interface CodeConflict {
+  indexRevision: string;
+  version: string;
+  base: string;
+  ours: string;
+  theirs: string;
+  working: string;
+}
+
+export interface CodeConflictApi {
+  read(projectId: string, path: string): Promise<CodeConflict>;
+  resolve(projectId: string, path: string, input: Pick<CodeConflict, "version" | "indexRevision"> & { text: string }): Promise<void>;
+}
+
 export interface CodeReviewPlatform {
   saveEdit?(projectId: string, path: string, text: string, version: string): Promise<string>;
   saveAs?(name: string, text: string): Promise<string | null>;
@@ -416,6 +430,7 @@ export interface CodeReviewPlatform {
     singleFile?: boolean;
   }): Promise<CodeRoundSnapshot>;
   fileHistory?: CodeFileHistoryApi;
+  conflicts?: CodeConflictApi;
   gitRevision?(this: void, projectId: string): Promise<string>;
   subscribeWorkspaceChanges?(this: void, callback: (event: CodeWorkspaceChangeEvent) => void): Promise<() => void>;
   switchWorktree?(projectId: string, path: string): Promise<CodeReviewProject>;

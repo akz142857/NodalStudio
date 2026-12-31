@@ -1,0 +1,69 @@
+.code-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(1100px, calc(var(--ds-viewport-width) * 0.94));
+  max-height: calc(var(--ds-viewport-height) * 0.91);
+  margin: calc(var(--ds-viewport-height) * 0.04) auto 0;
+  border-radius: var(--ds-radius-dialog);
+  border: 1px solid var(--ds-separator);
+  padding: 16px;
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: var(--ds-text-control);
+  overflow: auto;
+}
+.code-conflict > header,
+.code-conflict > footer,
+.code-conflict-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.code-conflict h2 { margin: 0; font-size: var(--ds-text-subheading); }
+.code-conflict p { margin: 0; color: var(--ds-secondary); white-space: normal; overflow-wrap: anywhere; }
+.code-conflict p[role="alert"] { color: var(--ds-danger); }
+.code-conflict > header strong {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.code-conflict > footer p { flex: 1 1 240px; }
+.code-conflict-bar .ds-select { max-width: 100%; }
+.code-conflict-sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr));
+  gap: 8px;
+}
+.code-conflict-sides section { display: grid; gap: 5px; min-width: 0; }
+.code-conflict pre,
+.code-conflict textarea {
+  margin: 0;
+  overflow: auto;
+  font-family: var(--ds-font-mono);
+  line-height: 1.5;
+  font-size: inherit;
+  white-space: pre;
+  tab-size: 4;
+  padding: 8px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-separator);
+  color: var(--ds-text);
+  background: var(--ds-sidebar);
+}
+.code-conflict pre {
+  min-height: 58px;
+  max-height: calc(var(--ds-viewport-height) * 0.2);
+  user-select: text;
+}
+.code-conflict textarea {
+  height: calc(var(--ds-viewport-height) * 0.42);
+  min-height: 135px;
+  resize: none;
+  background: var(--ds-surface);
+}
+.code-conflict textarea[readonly] { height: calc(var(--ds-viewport-height) * 0.65); }
+.code-conflict textarea:focus-visible { outline: var(--ds-focus-ring); }

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { openPlatformExternalUrl } from "../../platform/open-external-url";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -13,7 +14,7 @@ import { CodeRoundEvidence } from "./CodeRoundEvidence";
 import { normalizeReviewText } from "./code-review-checks";
 import { REVIEW_NOTES_CHANGED_EVENT } from "./code-review-notes";
 import { LINE_COMMENTS_CHANGED_EVENT, relocateLineComment } from "./code-review-line-comments";
-import { decideItem, inspectRound, itemSources, returnToAgent, roundError, type RoundContext } from "./code-review-rounds";
+import { decideItem, inspectRound, itemSources, restoreFixDraft, returnToAgent, roundError, type RoundContext } from "./code-review-rounds";
 import { roundDelta } from "./code-round-delta";
 import {
   atLocation, forgetRound, maxRecords, readRounds, supersededItems, roundRevision, roundStoreFailed, runState, subscribeRounds, type ReviewRound,
@@ -93,7 +94,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
   });
   const { snapshot, fingerprint } = inspect.data ?? {};
   const feedback = useQuery({
-    queryKey: ["code-round-feedback", projectId, round.id],
+    queryKey: ["code-round-feedback", projectId, round.id, round.items.map(i => i.decision)],
     queryFn: () => itemSources(round), retry: false, networkMode: "always", gcTime: 0,
   });
   const { data: sources, refetch: refreshFeedback } = feedback;
@@ -127,6 +128,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
   const before = asText(row?.before);
   const after = asText(row?.after);
   const active = selected.index;
+  const external = active !== undefined && items[active]?.external;
   const comment = active !== undefined && sources?.[active]?.comment;
   const anchor = useMemo(() => comment && after !== undefined
     ? relocateLineComment(comment, after.split("\n")) : undefined, [comment, after]);
@@ -145,6 +147,16 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
     } catch (cause) {
       setError(roundStoreFailed() ? "storage" : roundError(cause));
     } finally { setBusy(false); }
+  };
+  const restore = async () => {
+    if (!onSend || busy) return;
+    const request = ++sequence.current;
+    setBusy(true);
+    try {
+      const payload = await restoreFixDraft(context, round, () => request === sequence.current, t("codeCi.instructions"));
+      if (request === sequence.current) { onSend(payload); close(); }
+    } catch (cause) { setError(roundError(cause)); }
+    finally { setBusy(false); }
   };
   const resend = async () => {
     if (locked || !snapshot || !onSend) return;
@@ -187,7 +199,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
           <h3>{t("codeReview.round.feedback", { remaining, total: items.length })}</h3>
           {items.map((item, i) => <button key={i} type="button" aria-pressed={active === i}
             onClick={() => setChoice({ path: item.path, index: i })}>
-            <strong>{item.path}{item.line && " · L" + item.line}</strong>
+            <strong>{item.path || t("codeCi.task")}{item.line && " · L" + item.line}</strong>
             <span>{sources?.[i]?.text || (sources && !sources[i] ? t("codeReview.round.replaced") : t("codeReview.commentsPanel.noNoteText"))}</span>
             <small>{t(`codeReview.round.decision.${currentDecision(i)}`)}</small>
           </button>)}
@@ -205,6 +217,8 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
         <div className="code-round-reader">
           {active !== undefined && <div className="code-round-feedback">
             <strong>{sources?.[active]?.text || (sources && !sources[active] ? t("codeReview.round.replaced") : t("codeReview.commentsPanel.noNoteText"))}</strong>
+            {external && <Button variant="ghost" size="small" onClick={() => void openPlatformExternalUrl(external.url)}>
+              {t("codeCi.origin")}</Button>}
             {comment && <span>{line ? t("codeReview.round.currentLine", { line }) : t("codeReview.round.lostLine")}</span>}
           </div>}
           {row && before !== undefined && after !== undefined ?
@@ -212,6 +226,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
               text={after} lineCommentsEnabled={false} heading={<span title={selected.path}>{selected.path}</span>}
               comparison={t(row.status === "same" ? "codeReview.round.same" : before === after ? "codeReview.round.metadata" : "codeReview.round.direction")}
               onCopy={onCopy} arrival={arrival} />
+            : !selected.path && external ? <p>{t("codeCi.taskHint")}</p>
             : <p>{t(inspect.isFetching ? "codeReview.round.loading" : "codeReview.round.missing")}</p>}
           {active !== undefined && sources?.[active] && <div className="code-round-decisions">
             <span>{t(`codeReview.round.decision.${currentDecision(active)}`)}</span>
@@ -253,6 +268,8 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
             try { forgetRound(round.id); close(); } catch { setError("storage"); }
           }}>{t("codeReview.round.forget")}</Button>
         </> : <Button size="small" variant="ghost" disabled={busy} onClick={() => setDeleting(true)}>{t("codeReview.round.forget")}</Button>)}
+        {round.pull && !run && onSend && !deleting && <Button size="small" busy={busy} onClick={() => void restore()}>
+          {t("codeCi.restore")}</Button>}
         {returned > 0 && onSend && !deleting && <Button variant="primary" size="small" disabled={locked} onClick={() => void resend()}>
           {t("codeReview.round.resend", { count: returned })}</Button>}
       </footer>

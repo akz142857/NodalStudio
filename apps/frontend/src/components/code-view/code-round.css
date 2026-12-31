@@ -122,3 +122,16 @@
   overflow-wrap: anywhere;
 }
 .code-round-retire p { margin: 3px 0; }
+
+@media (max-width: 660px) {
+  .code-definition-dialog.code-round-dialog { overflow: auto; }
+  .code-round-dialog .code-round-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(70px, 26%) minmax(0, 1fr);
+    min-height: 390px;
+    flex-shrink: 0;
+  }
+  .code-round-list { border-inline-end: 0; border-bottom: 1px solid var(--ds-separator); }
+  .code-round-feedback { display: flex; align-items: center; justify-content: space-between; }
+  .code-round-feedback > strong { min-width: 0; }
+}

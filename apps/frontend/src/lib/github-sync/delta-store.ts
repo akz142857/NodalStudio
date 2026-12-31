@@ -1,7 +1,9 @@
+import { checkTone, normalizeGitHubCheckTone } from "./checks";
+export { normalizeGitHubCheckTone } from "./checks";
 import { create } from "zustand";
 import type { GitHubTaskItem, GitHubTaskStatusSnapshot } from "../../platform/github";
 import { GITHUB_RATE_LIMIT_PAUSE_THRESHOLD } from "./cadence";
-import { makeGitHubItemKey, makeGitHubRepoKey } from "./query-keys";
+import { liveStatusKey, makeGitHubItemKey, makeGitHubRepoKey } from "./query-keys";
 
 export type GitHubTaskDeltaKind =
   | "new"
@@ -21,6 +23,7 @@ export interface GitHubTaskDelta {
 }
 
 export interface GitHubTaskSnapshot {
+  accountId?: string | null;
   state: string;
   isDraft: boolean;
   checkState: string | null;
@@ -36,44 +39,17 @@ export interface GitHubHostRateLimit {
 }
 
 export interface RecordTaskListSnapshotOptions {
+  accountId?: string | null;
   resetBaseline?: boolean;
   clearDeltas?: boolean;
   nowIso?: string;
 }
 
-export type NormalizedGitHubCheckTone = "success" | "failure" | "pending" | "unknown" | null;
+export type NormalizedGitHubCheckTone = ReturnType<typeof normalizeGitHubCheckTone>;
 
 const MAX_STORED_SCOPES = 32;
 const MAX_STORED_LIVE_STATUSES = 256;
 const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
-
-export function normalizeGitHubCheckTone(checkState: string | null): NormalizedGitHubCheckTone {
-  if (!checkState) return null;
-  const lower = checkState.trim().toLowerCase();
-  if (!lower) return null;
-  if (lower === "success" || lower === "passed" || lower === "neutral" || lower === "skipped") {
-    return "success";
-  }
-  if (
-    lower === "failure" ||
-    lower === "error" ||
-    lower === "failed" ||
-    lower === "timed_out" ||
-    lower === "action_required" ||
-    lower === "cancelled"
-  ) {
-    return "failure";
-  }
-  if (
-    lower === "pending" ||
-    lower === "in_progress" ||
-    lower === "queued" ||
-    lower === "waiting"
-  ) {
-    return "pending";
-  }
-  return "unknown";
-}
 
 function compareIsoTimestamps(a: string, b: string): number {
   const parsedA = Date.parse(a);
@@ -125,9 +101,21 @@ function toTaskSnapshot(item: GitHubTaskItem): GitHubTaskSnapshot {
   };
 }
 
+// Older clients can report an aggregate success for inconclusive jobs.
+// A cold SQLite seed is never equivalent to a server revalidation.
+export function displayCheckState(snapshot: GitHubTaskStatusSnapshot) {
+  if (snapshot.kind !== "pr") return null;
+  if (snapshot.checksError != null || snapshot.checksVerified === false ||
+    (snapshot.fromCache && !snapshot.checksVerified)) return "unknown";
+  if (normalizeGitHubCheckTone(snapshot.checkState) === "success" &&
+    (!snapshot.headSha || !snapshot.checks.length || snapshot.checks.some(c => checkTone(c) !== "success"))) return "unknown";
+  return snapshot.checkState;
+}
+
 export function mergeLiveStatusIntoItems(
   items: readonly GitHubTaskItem[],
   liveStatusByItem: Record<string, GitHubTaskStatusSnapshot>,
+  accountId?: string | null,
 ): GitHubTaskItem[] {
   if (items.length === 0) return [];
   const hasAnyLive = Object.keys(liveStatusByItem).length > 0;
@@ -135,17 +123,19 @@ export function mergeLiveStatusIntoItems(
 
   return items.map((item) => {
     const itemKey = makeGitHubItemKey(item.host, item.owner, item.repo, item.kind, item.number);
-    const live = liveStatusByItem[itemKey];
+    const live = liveStatusByItem[liveStatusKey(itemKey, accountId)];
     if (!live) return item;
 
     const liveIsFresher = compareIsoTimestamps(live.updatedAt, item.updatedAt) >= 0;
-    const fillsMissingCheck = item.checkState == null && live.checkState != null;
+    const sameHead = Boolean(item.headSha && live.headSha === item.headSha);
+    const latestCheck = displayCheckState(live);
+    const fillsMissingCheck = sameHead && item.checkState == null && latestCheck != null;
     if (!liveIsFresher && !fillsMissingCheck) {
       return item;
     }
 
     if (liveIsFresher) {
-      const nextCheckState = live.checkState ?? item.checkState;
+      const nextCheckState = latestCheck ?? (sameHead ? item.checkState : null);
       const nextHeadSha = live.headSha ?? item.headSha;
       const nextTitle = live.title || item.title;
       if (
@@ -171,7 +161,7 @@ export function mergeLiveStatusIntoItems(
 
     return {
       ...item,
-      checkState: live.checkState,
+      checkState: latestCheck,
     };
   });
 }
@@ -204,10 +194,13 @@ function touchRecordKey<T>(
   return capRecordEntries(next, maxEntries);
 }
 
+// The sequence belongs to the evidence, so it expires with the bounded live cache.
+type LiveTaskStatus = GitHubTaskStatusSnapshot & { checkRequestId?: number };
+
 export interface GitHubSyncStoreState {
   knownSnapshotsByScope: Record<string, Record<string, GitHubTaskSnapshot>>;
   deltasByScope: Record<string, Record<string, GitHubTaskDelta>>;
-  liveStatusByItem: Record<string, GitHubTaskStatusSnapshot>;
+  liveStatusByItem: Record<string, LiveTaskStatus>;
   rateLimitByHost: Record<string, GitHubHostRateLimit>;
   recentMutationByRepo: Record<string, number>;
   lastFocusedRefreshByScope: Record<string, number>;
@@ -217,13 +210,16 @@ export interface GitHubSyncStoreState {
     items: readonly GitHubTaskItem[],
     options?: RecordTaskListSnapshotOptions,
   ) => void;
+  /** Returns the newer snapshot if this network response was superseded. */
   backfillTaskStatus: (
     host: string,
     owner: string,
     repo: string,
     snapshot: GitHubTaskStatusSnapshot,
     nowIso?: string,
-  ) => void;
+    accountId?: string | null,
+    request?: { id: number; metadataOnly?: boolean },
+  ) => GitHubTaskStatusSnapshot | undefined;
   recordRateLimit: (
     host: string,
     remaining: number | null,
@@ -247,13 +243,14 @@ const INITIAL_DATA_STATE = {
   lastFocusedRefreshByScope: {} as Record<string, number>,
 };
 
-export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
+export const useGitHubSyncStore = create<GitHubSyncStoreState>((set, get) => ({
   ...INITIAL_DATA_STATE,
 
   recordTaskListSnapshot: (scopeKey, items, options) => {
     const nowIso = options?.nowIso ?? new Date().toISOString();
     set((state) => {
-      const mergedItems = mergeLiveStatusIntoItems(items, state.liveStatusByItem);
+      const accountId = options?.accountId ?? null;
+      const mergedItems = mergeLiveStatusIntoItems(items, state.liveStatusByItem, accountId);
       const nextSnapshots: Record<string, GitHubTaskSnapshot> = {};
       for (const item of mergedItems) {
         const itemKey = makeGitHubItemKey(
@@ -263,7 +260,7 @@ export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
           item.kind,
           item.number,
         );
-        nextSnapshots[itemKey] = toTaskSnapshot(item);
+        nextSnapshots[itemKey] = { ...toTaskSnapshot(item), accountId };
       }
 
       const prevSnapshots = state.knownSnapshotsByScope[scopeKey];
@@ -339,30 +336,30 @@ export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
     });
   },
 
-  backfillTaskStatus: (host, owner, repo, snapshot, nowIso) => {
+  backfillTaskStatus: (host, owner, repo, snapshot, nowIso, accountId = null, request) => {
     const detectedAt = nowIso ?? new Date().toISOString();
     const itemKey = makeGitHubItemKey(host, owner, repo, snapshot.kind, snapshot.number);
 
-    set((state) => {
-      const existingLive = state.liveStatusByItem[itemKey];
-      const sameHeadSha =
-        existingLive != null &&
-        existingLive.headSha != null &&
-        snapshot.headSha != null &&
-        existingLive.headSha === snapshot.headSha;
+    const liveKey = liveStatusKey(itemKey, accountId);
+    const existingLive = get().liveStatusByItem[liveKey];
+    if (existingLive?.checkRequestId != null && (!request || existingLive.checkRequestId > request.id)) {
+      return existingLive;
+    }
 
-      const effectiveSnapshot: GitHubTaskStatusSnapshot =
-        snapshot.checkState == null && sameHeadSha && existingLive.checkState != null
-          ? {
-              ...snapshot,
-              checkState: existingLive.checkState,
-              checks: snapshot.checks.length > 0 ? snapshot.checks : existingLive.checks,
-            }
-          : snapshot;
+    set((state) => {
+      // A delayed cache seed must not erase a completed network request from another view.
+      if (!request && existingLive && snapshot.fromCache && !snapshot.checksVerified && !snapshot.checksError &&
+        (!existingLive.fromCache || existingLive.checksVerified)) return state;
+      const effectiveSnapshot: LiveTaskStatus = {
+        ...snapshot,
+        checkState: displayCheckState(snapshot),
+        // A metadata refresh that reuses an old check must not eclipse a real check in flight.
+        checkRequestId: request?.metadataOnly ? existingLive?.checkRequestId : request?.id,
+      };
 
       const nextLiveStatusByItem = touchRecordKey(
         state.liveStatusByItem,
-        itemKey,
+        liveKey,
         effectiveSnapshot,
         MAX_STORED_LIVE_STATUSES,
       );
@@ -378,12 +375,13 @@ export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
 
       for (const [scopeKey, scopeSnapshots] of Object.entries(state.knownSnapshotsByScope)) {
         const prevSnap = scopeSnapshots[itemKey];
-        if (!prevSnap) continue;
+        if (!prevSnap || prevSnap.accountId !== accountId) continue;
 
         const nextSnap: GitHubTaskSnapshot = {
+          accountId,
           state: effectiveSnapshot.state,
           isDraft: effectiveSnapshot.isDraft,
-          checkState: effectiveSnapshot.checkState ?? prevSnap.checkState,
+          checkState: effectiveSnapshot.checkState,
           headSha: effectiveSnapshot.headSha ?? prevSnap.headSha,
           updatedAt:
             compareIsoTimestamps(effectiveSnapshot.updatedAt, prevSnap.updatedAt) >= 0
@@ -409,6 +407,13 @@ export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
           };
         }
 
+        if (!deltaKind && state.deltasByScope[scopeKey]?.[itemKey]?.kind === "ci_pass" &&
+            normalizeGitHubCheckTone(nextSnap.checkState) !== "success") {
+          deltasChanged = true;
+          const remaining = { ...nextDeltasByScope[scopeKey] };
+          delete remaining[itemKey];
+          nextDeltasByScope[scopeKey] = remaining;
+        }
         if (deltaKind) {
           deltasChanged = true;
           nextDeltasByScope[scopeKey] = {
@@ -424,6 +429,7 @@ export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
         deltasByScope: deltasChanged ? nextDeltasByScope : state.deltasByScope,
       };
     });
+    return undefined;
   },
 
   recordRateLimit: (host, remaining, resetAt, isRateLimitedError = false, nowMs = Date.now()) => {

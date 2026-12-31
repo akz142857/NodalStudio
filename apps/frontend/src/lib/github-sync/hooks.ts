@@ -22,7 +22,9 @@ import {
   isRecentlyMutated,
   subscribeUserActivity,
 } from "./cadence";
+import { checkTone } from "./checks";
 import {
+  displayCheckState,
   mergeLiveStatusIntoItems,
   normalizeGitHubCheckTone,
   useGitHubSyncStore,
@@ -30,6 +32,7 @@ import {
 } from "./delta-store";
 import {
   githubKeys,
+  liveStatusKey,
   makeGitHubItemKey,
   makeGitHubListScopeKey,
   makeGitHubRepoKey,
@@ -38,6 +41,9 @@ import {
 const EMPTY_DELTAS: Record<string, GitHubTaskDelta> = {};
 const EMPTY_ITEMS: GitHubTaskItem[] = [];
 let githubSyncRevision = 0;
+// Detail and status use independent queries. Their timestamps can be identical
+// across a rerun, so compare request starts within each account and PR.
+let nextCheckRequestId = 0;
 
 const FALLBACK_INERT_QUERY_CLIENT = new QueryClient({
   defaultOptions: {
@@ -77,7 +83,7 @@ function shouldRetryGitHubQuery(
   return !NON_RETRYABLE_ERROR_CODES.has(parsed.code);
 }
 
-function detailToStatusSnapshot(detail: GitHubTaskDetail): GitHubTaskStatusSnapshot {
+function detailToStatusSnapshot(detail: GitHubTaskDetail, seed = false): GitHubTaskStatusSnapshot {
   return {
     kind: detail.item.kind,
     number: detail.item.number,
@@ -87,6 +93,7 @@ function detailToStatusSnapshot(detail: GitHubTaskDetail): GitHubTaskStatusSnaps
     assignees: detail.item.assignees,
     requestedReviewers: detail.item.requestedReviewers,
     checkState: detail.item.checkState,
+    checksVerified: detail.item.kind === "pr" ? !seed && detail.item.checkState != null && detail.item.checkState !== "unknown" : undefined,
     checks: detail.checks,
     headSha: detail.item.headSha,
     updatedAt: detail.item.updatedAt,
@@ -259,7 +266,7 @@ export function useGitHubTaskListSync(
           return;
         }
         effectiveClient.setQueryData<GitHubTaskListResponse>(queryKey, cached, { updatedAt: 1 });
-        useGitHubSyncStore.getState().recordTaskListSnapshot(scopeKey, cached.items);
+        useGitHubSyncStore.getState().recordTaskListSnapshot(scopeKey, cached.items, { accountId });
       })
       .catch(() => {
         // Silent fallback on cache_miss or transient local cache read issues;
@@ -318,7 +325,7 @@ export function useGitHubTaskListSync(
             response.rateLimitResetAt,
             false,
           );
-          store.recordTaskListSnapshot(scopeKey, response.items);
+          store.recordTaskListSnapshot(scopeKey, response.items, { accountId });
           return response;
         } catch (err) {
           const parsed = parseGitHubError(err);
@@ -333,7 +340,7 @@ export function useGitHubTaskListSync(
         const rateLimit = store.rateLimitByHost[hostKey];
         const lastMutationMs = store.recentMutationByRepo[repoKey];
         const rawItems = query.state.data?.items ?? EMPTY_ITEMS;
-        const merged = mergeLiveStatusIntoItems(rawItems, store.liveStatusByItem);
+        const merged = mergeLiveStatusIntoItems(rawItems, store.liveStatusByItem, accountId);
         const hasPendingCi = merged.some(
           (item) => normalizeGitHubCheckTone(item.checkState) === "pending",
         );
@@ -378,8 +385,8 @@ export function useGitHubTaskListSync(
 
   const rawItems = queryResult.data?.items;
   const items = useMemo(
-    () => (rawItems ? mergeLiveStatusIntoItems(rawItems, liveStatusByItem) : EMPTY_ITEMS),
-    [rawItems, liveStatusByItem],
+    () => (rawItems ? mergeLiveStatusIntoItems(rawItems, liveStatusByItem, accountId) : EMPTY_ITEMS),
+    [rawItems, liveStatusByItem, accountId],
   );
 
   const parsedError = useMemo(
@@ -505,10 +512,17 @@ export function useGitHubTaskDetailSync(
         if (effectiveClient.getQueryData<GitHubTaskDetail>(queryKey) !== undefined) {
           return;
         }
-        effectiveClient.setQueryData<GitHubTaskDetail>(queryKey, cached, { updatedAt: 1 });
+        // The detail screen renders individual job conclusions as well as the list aggregate.
+        // Keep the cached links accessible without showing an unverified pass.
+        const seed = cached.item.kind === "pr" ? {
+          ...cached,
+          item: { ...cached.item, checkState: "unknown" },
+          checks: cached.checks.map(check => checkTone(check) === "success" ? { ...check, conclusion: null } : check),
+        } : cached;
+        effectiveClient.setQueryData<GitHubTaskDetail>(queryKey, seed, { updatedAt: 1 });
         useGitHubSyncStore
           .getState()
-          .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(cached));
+          .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(seed, true), undefined, accountId);
       })
       .catch(() => {
         // Silent fallback on cache_miss.
@@ -530,6 +544,7 @@ export function useGitHubTaskDetailSync(
         const isManual = manualRefreshRef.current;
         manualRefreshRef.current = false;
         try {
+          const request = safeKind === "pr" ? { id: ++nextCheckRequestId } : undefined;
           const detail = await githubGetTaskDetail({
             host: safeHost,
             owner: safeOwner,
@@ -541,9 +556,18 @@ export function useGitHubTaskDetailSync(
             background: !isManual,
           });
           signal.throwIfAborted();
-          useGitHubSyncStore
+          const newer = useGitHubSyncStore
             .getState()
-            .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(detail));
+            .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(detail), undefined, accountId, request);
+          if (newer) {
+            // Preserve the requested comments, never attach another commit's jobs to them.
+            const sameHead = Boolean(newer.headSha && newer.headSha === detail.item.headSha);
+            return {
+              ...detail,
+              item: { ...detail.item, checkState: sameHead ? newer.checkState : "unknown" },
+              checks: sameHead ? newer.checks : [],
+            };
+          }
           return detail;
         } catch (err) {
           const parsed = parseGitHubError(err);
@@ -634,8 +658,8 @@ export function useGitHubTaskStatusSync(
     [safeHost, safeOwner, safeRepo],
   );
   const itemKey = useMemo(
-    () => makeGitHubItemKey(safeHost, safeOwner, safeRepo, safeKind, safeNumber),
-    [safeHost, safeOwner, safeRepo, safeKind, safeNumber],
+    () => liveStatusKey(makeGitHubItemKey(safeHost, safeOwner, safeRepo, safeKind, safeNumber), accountId),
+    [safeHost, safeOwner, safeRepo, safeKind, safeNumber, accountId],
   );
   const queryKey = useMemo(
     () => {
@@ -684,10 +708,11 @@ export function useGitHubTaskStatusSync(
         if (effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) !== undefined) {
           return;
         }
-        effectiveClient.setQueryData<GitHubTaskStatusSnapshot>(queryKey, cached, { updatedAt: 1 });
+        const seed = safeKind === "pr" ? { ...cached, checksVerified: false, checkState: "unknown" } : cached;
+        effectiveClient.setQueryData<GitHubTaskStatusSnapshot>(queryKey, seed, { updatedAt: 1 });
         useGitHubSyncStore
           .getState()
-          .backfillTaskStatus(safeHost, safeOwner, safeRepo, cached);
+          .backfillTaskStatus(safeHost, safeOwner, safeRepo, seed, undefined, accountId);
       })
       .catch(() => {
         // Silent fallback on cache_miss.
@@ -711,15 +736,16 @@ export function useGitHubTaskStatusSync(
 
         const store = useGitHubSyncStore.getState();
         const cached =
-          effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) ??
-          store.liveStatusByItem[itemKey];
+          store.liveStatusByItem[itemKey] ??
+          effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey);
         const knownHeadSha = cached?.headSha ?? null;
-        const cachedTone = normalizeGitHubCheckTone(cached?.checkState ?? null);
+        const cachedTone = normalizeGitHubCheckTone(cached ? displayCheckState(cached) : null);
         const includeChecks =
           safeKind === "pr" &&
-          (pollChecks || isManual || !cached || Boolean(cached.checksError) || cached.checkState == null || cachedTone === "pending");
+          (pollChecks || isManual || !cachedTone || cachedTone === "unknown" || cachedTone === "pending");
 
         try {
+          const requestId = safeKind === "pr" ? ++nextCheckRequestId : undefined;
           const snapshot = await githubGetTaskStatus({
             host: safeHost,
             owner: safeOwner,
@@ -733,24 +759,26 @@ export function useGitHubTaskStatusSync(
             background: !isManual,
           });
 
-          // Keep the previous CI evidence on the same head when the check fetch fails or is skipped.
-          const sameHeadSha =
-            cached != null &&
-            cached.headSha != null &&
-            snapshot.headSha != null &&
-            cached.headSha === snapshot.headSha;
-          const effectiveSnapshot: GitHubTaskStatusSnapshot = snapshot.checksError && sameHeadSha && cached.checksSyncedAt
-            ? { ...snapshot, checks: cached.checks, checkState: cached.checkState, checksSyncedAt: cached.checksSyncedAt }
-            : !includeChecks && snapshot.checkState == null && sameHeadSha && cached.checkState != null
+          signal.throwIfAborted();
+          const latestStore = useGitHubSyncStore.getState();
+          // Another view can have refreshed this head while the metadata request was in flight.
+          const evidence = latestStore.liveStatusByItem[itemKey] ?? cached;
+          const sameHeadSha = evidence?.headSha != null && evidence.headSha === snapshot.headSha;
+          const latestTone = sameHeadSha && normalizeGitHubCheckTone(displayCheckState(evidence));
+          const metadataOnly = !includeChecks && sameHeadSha && !snapshot.checksSyncedAt && !snapshot.checksError
+            && snapshot.checksVerified !== false && snapshot.checkState == null;
+          const effectiveSnapshot: GitHubTaskStatusSnapshot = snapshot.checksError && sameHeadSha && evidence.checksSyncedAt
+            ? { ...snapshot, checks: evidence.checks, checkState: "unknown", checksVerified: false, checksSyncedAt: evidence.checksSyncedAt }
+            : metadataOnly && latestTone && latestTone !== "unknown"
               ? {
                   ...snapshot,
-                  checkState: cached.checkState,
-                  checks: snapshot.checks.length > 0 ? snapshot.checks : cached.checks,
+                  checkState: evidence.checkState,
+                  checks: evidence.checks,
+                  checksVerified: evidence.checksVerified ?? !evidence.fromCache,
+                  checksSyncedAt: evidence.checksSyncedAt,
                 }
               : snapshot;
 
-          signal.throwIfAborted();
-          const latestStore = useGitHubSyncStore.getState();
           const checksRateLimited = parseGitHubError(effectiveSnapshot.checksError).code === "rate_limited";
           latestStore.recordRateLimit(
             safeHost,
@@ -758,8 +786,11 @@ export function useGitHubTaskStatusSync(
             checksRateLimited ? null : effectiveSnapshot.rateLimitResetAt,
             checksRateLimited,
           );
-          latestStore.backfillTaskStatus(safeHost, safeOwner, safeRepo, effectiveSnapshot);
-          return effectiveSnapshot;
+          const newer = latestStore.backfillTaskStatus(
+            safeHost, safeOwner, safeRepo, effectiveSnapshot, undefined, accountId,
+            requestId == null ? undefined : { id: requestId, metadataOnly },
+          );
+          return newer ?? effectiveSnapshot;
         } catch (err) {
           const parsed = parseGitHubError(err);
           if (!signal.aborted && parsed.code === "rate_limited") {
