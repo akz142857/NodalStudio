@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CaptureSnapshotResult, SemanticBundle } from "./platform";
 import { getPlatform } from "./platform";
 import { reportSnapshot, reportSemantics } from "./test/schema-report-fixture";
@@ -40,6 +40,8 @@ function mount() {
 }
 
 describe("App layout persistence wiring", () => {
+  // A previous test may have persisted the expanded inspector after the debounce.
+  beforeEach(() => localStorage.clear());
   afterEach(() => vi.restoreAllMocks());
 
   it("opens layout saving only after the loaded snapshot's semantics finish loading", async () => {
