@@ -22,6 +22,15 @@
   justify-content: flex-end;
 }
 
+.pr-review-composer[data-dialog-placed] > :is(.code-task-modal-field, pre) {
+  flex: 1;
+  max-height: none;
+}
+.pr-review-composer[data-dialog-placed] > label.code-task-modal-field {
+  grid-template-rows: auto 1fr;
+}
+.pr-review-composer[data-dialog-placed] textarea { resize: none; }
+
 .pr-review-conditions,
 .pr-review-thread {
   display: grid;

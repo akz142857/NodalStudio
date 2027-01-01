@@ -1,6 +1,7 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
+import { DialogGrip, type DialogPlacement } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type {
@@ -23,12 +24,13 @@ export function CodeFileHistory(props: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [refresh, setRefresh] = useState(0);
-  const close = () => setOpen(false);
+  const placement: DialogPlacement = useRef(undefined);
+  const close = () => { placement.current = undefined; setOpen(false); };
   return <>
     <IconButton icon="history" className="code-review-tool" label={t("codeReview.history.title")}
       onClick={event => { event.currentTarget.focus(); setOpen(true); }} />
     {open && <ModalSurface key={refresh} label={t("codeReview.history.title")} onDismiss={close}>
-      <HistoryDialog {...props} close={close} refresh={() => setRefresh(n => n + 1)} />
+      <HistoryDialog {...props} placement={placement} close={close} refresh={() => setRefresh(n => n + 1)} />
     </ModalSurface>}
   </>;
 }
@@ -50,7 +52,7 @@ function failure(error: unknown) {
 interface Cursor { scope?: CodeHistoryScope; offset: number }
 const firstPage: Cursor = { offset: 0 };
 
-function HistoryDialog({ close, refresh, ...props }: Props & { close(this: void): void; refresh(this: void): void }) {
+function HistoryDialog({ close, refresh, placement, ...props }: Props & { placement: DialogPlacement; close(this: void): void; refresh(this: void): void }) {
   const { api, projectId, path } = props;
   const { t } = useI18n();
   const session = useId();
@@ -97,6 +99,7 @@ function HistoryDialog({ close, refresh, ...props }: Props & { close(this: void)
             commit={selected} entries={entries} />
             : <p role="status">{t(versions.hasNextPage || limited ? "codeReview.history.noChanges" : "codeReview.history.empty")}</p>}
         </div>}
+    <DialogGrip windowKey="code-history" minWidth={520} placement={placement} />
   </div>;
 }
 

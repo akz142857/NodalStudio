@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../../design-system/Button";
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
 import { checkTone } from "../../../lib/github-sync/checks";
@@ -39,15 +40,16 @@ export function ReviewDraftBoundary({ children }: { children: ReactNode }) {
     {children}
     {copy && <ModalSurface label={t("prReview.detached")} onDismiss={select}>
       <div className="code-task-modal pr-review-composer ds-surface">
-        <label className="code-task-modal-field">
-          {t("prReview.detached")}
-          <textarea ref={field} data-modal-focus readOnly value={copy.body} />
-        </label>
+        <h2 className="code-task-modal-title">{t("prReview.detached")}</h2>
+        <div className="code-task-modal-field">
+          <textarea ref={field} data-modal-focus aria-label={t("prReview.detached")} readOnly value={copy.body} />
+        </div>
         {copy.attempted && <div role="alert">{t("prReview.checkSent")}</div>}
         <div className="pr-review-bar">
           <Button onClick={select}>{t("prReview.selectText")}</Button>
           <Button variant="danger" onClick={() => setCopy(undefined)}>{t("codeReview.discardDraftConfirm")}</Button>
         </div>
+        <DialogGrip windowKey="pr-review-draft" minWidth={420} />
       </div>
     </ModalSurface>}
   </RecoverDraft.Provider>;
@@ -198,6 +200,7 @@ function Composer({ session, stale, onCancel, onSent, openExternal }: {
           </> : <Button variant="primary" disabled={!dirty} onClick={() => setPreview(true)}>{t("prReview.preview")}</Button>)}
         </>}
       </div>
+      <DialogGrip windowKey="pr-review" minWidth={420} />
     </div>
   </ModalSurface>;
 }

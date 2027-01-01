@@ -6,6 +6,7 @@ import { syntaxHighlighting } from "@codemirror/language";
 import { MergeView } from "@codemirror/merge";
 import { sqlHighlightStyle } from "../../design-system/sql-highlight";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { IconButton } from "../IconButton";
@@ -95,6 +96,7 @@ function Comparison({ path, before, after, language, theme, comparison, onClose,
       <div className="code-split-labels"><span>{left}</span><span>{right}</span></div>
       <div ref={host} className="code-split-views" />
       <footer>{comparison}</footer>
+      <DialogGrip windowKey="code-split" minWidth={520} minHeight={300} />
     </div>
   </ModalSurface>;
 }

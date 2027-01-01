@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
 import type { CodeReviewAgentHandoffPayload } from "../../agents/agent-draft-attachments";
@@ -61,6 +62,7 @@ export function CodePrFix({ request, context, available, watchKey, onCancel, onD
             {t("codeCi.draft")}</Button>}
         </div>
       </div>
+      <DialogGrip windowKey="pr-fix" minWidth={420} />
     </section>
   </ModalSurface>;
 }

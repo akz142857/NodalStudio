@@ -296,6 +296,7 @@ it.each([false, true])("keeps only the user's local text when an account reset r
   view.rerender(<ReviewDraftBoundary>{null}</ReviewDraftBoundary>);
   const modal = within(screen.getByRole("dialog"));
   expect(modal.getByRole("textbox")).toHaveValue("My private draft");
+  expect(modal.getByRole("button", { name: "Resize window" }).parentElement).toHaveAttribute("data-dialog-window", "pr-review-draft");
   expect(modal.getByRole("textbox")).toHaveAttribute("readonly");
   expect(modal.queryByText(/org\/test|@dev|fix the parser|Confirm on GitHub/)).toBeNull();
   expect(Boolean(modal.queryByRole("alert"))).toBe(attempted);

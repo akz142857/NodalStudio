@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -114,9 +115,12 @@ export function PreviousDefinition({ item, at, id }: { item: ChangeReviewItem; a
           <b>{title}</b>
           <Button data-modal-focus size="small" onClick={() => setOpen(false)}>{zh ? "返回复核" : "Back to review"}</Button>
         </header>
-        <h3>{item.title}</h3>
-        <small>{at ? formatDate(at) : ""} · {id}</small>
-        <Evidence value={item.before} />
+        <div className="review-previous-body" tabIndex={0}>
+          <h3>{item.title}</h3>
+          <small>{at ? formatDate(at) : ""} · {id}</small>
+          <Evidence value={item.before} />
+        </div>
+        <DialogGrip windowKey="review-previous" />
       </section>
     </ModalSurface>}
   </>;
