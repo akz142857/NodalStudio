@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { isKeyboardComposing } from "../components/keyboard-composition";
 import { appUiScale } from "../components/popup-layout";
 import { useI18n } from "../i18n";
-import { dragDialog, fitDialog, readDialogSize, saveDialogSize, type DialogRect, type DialogSize } from "./dialog-geometry";
+import { ResizeCorners } from "./ResizeCorners";
+import { type DialogCorner, dragDialog, fitDialog, preferredDialogSize, readDialogSize, saveDialogSize, type DialogRect, type DialogSize } from "./dialog-geometry";
 
 const interactive = 'button, input, textarea, select, a, label, summary, [contenteditable], [role="button"], [role="tab"], [role="switch"]';
 const arrows: Record<string, [number, number]> = {
@@ -33,11 +34,12 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
   useLayoutEffect(() => {
     const grip = ref.current!;
     const panel = grip.parentElement!;
+    const corners = panel.querySelectorAll<HTMLElement>(":scope > [data-resize-corner]");
     const host = contained ? panel.parentElement : null;
     const title = panel.querySelector<HTMLElement>(titleSelector);
     const min = { width: minWidth, height: minHeight };
     let preferred: DialogSize | DialogRect | undefined = placement?.current ?? readDialogSize(windowKey);
-    let drag: { id: number; handle: HTMLElement; x: number; y: number; scale: number;
+    let drag: { id: number; handle: HTMLElement; action: DialogCorner | "move"; x: number; y: number; scale: number;
       start: DialogRect; bounds: DialogSize; result?: DialogRect } | undefined;
 
     panel.dataset.dialogWindow = windowKey;
@@ -77,19 +79,26 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
       else place();
     }
 
-    function commit(rect?: DialogRect, resize = true) {
+    function commit(start: DialogRect, next: DialogRect, bounds: DialogSize) {
+      const resized = start.width !== next.width || start.height !== next.height;
+      if (!resized && start.left === next.left && start.top === next.top) {
+        restore();
+        return;
+      }
+      const rect = { ...next, ...preferredDialogSize(start, next, bounds, preferred) };
       preferred = rect;
       if (placement) placement.current = rect;
-      if (resize) setStorageError(!saveDialogSize(windowKey, rect));
+      if (resized) setStorageError(!saveDialogSize(windowKey, rect));
     }
 
     function down(event: PointerEvent) {
       if (drag || event.button !== 0 || event.isPrimary === false || !(event.currentTarget instanceof HTMLElement)) return;
       const handle = event.currentTarget;
-      if (handle !== grip && event.target instanceof Element && event.target.closest(interactive)) return;
+      const action = handle === title ? "move" : handle.dataset.resizeCorner as DialogCorner;
+      if (action === "move" && event.target instanceof Element && event.target.closest(interactive)) return;
       const scale = appUiScale();
       const bounds = limits(scale);
-      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, scale, handle, bounds, start: measure(scale, bounds) };
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, scale, handle, action, bounds, start: measure(scale, bounds) };
       event.preventDefault();
       handle.setPointerCapture(event.pointerId);
     }
@@ -99,16 +108,16 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
       const dx = (event.clientX - drag.x) / drag.scale;
       const dy = (event.clientY - drag.y) / drag.scale;
       if (!drag.result && Math.abs(dx) + Math.abs(dy) < 2) return;
-      drag.result = dragDialog(drag.start, dx, dy, drag.handle === grip, drag.bounds, min);
+      drag.result = dragDialog(drag.start, dx, dy, drag.action, drag.bounds, min);
       place(drag.result);
     }
 
     function finish(event?: PointerEvent) {
       if (!drag || (event && drag.id !== event.pointerId)) return;
-      const { handle, id, result } = drag;
+      const { handle, id, result, start, bounds } = drag;
       drag = undefined;
       if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
-      if (event?.type === "pointerup" && result) commit(result, handle === grip);
+      if (event?.type === "pointerup" && result) commit(start, result, bounds);
       else if (result) restore();
     }
 
@@ -126,24 +135,45 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
         if (!step) return reset();
         const scale = appUiScale();
         const bounds = limits(scale);
-        const next = dragDialog(measure(scale, bounds), step[0] * 16, step[1] * 16, !event.shiftKey, bounds, min);
+        const start = measure(scale, bounds);
+        const next = dragDialog(start, step[0] * 16, step[1] * 16, event.shiftKey ? "move" : "sw", bounds, min);
         place(next);
-        commit(next, !event.shiftKey);
+        commit(start, next, bounds);
       }
     }
 
     function reset() {
       finish();
-      commit();
+      preferred = undefined;
+      if (placement) placement.current = undefined;
+      setStorageError(!saveDialogSize(windowKey));
       restore();
     }
     function reflow() {
       finish();
       restore();
     }
+    let scrollObserver: ResizeObserver | undefined;
     function scroll() {
       // Some legacy panels scroll the entire surface, including its padding.
-      grip.style.translate = panel.scrollLeft + "px " + panel.scrollTop + "px";
+      const { scrollLeft, scrollTop } = panel;
+      const offset = scrollLeft + "px " + scrollTop + "px";
+      for (const corner of corners) corner.style.translate = offset;
+      if (!scrollLeft && !scrollTop) {
+        scrollObserver?.disconnect();
+        scrollObserver = undefined;
+      } else if (!scrollObserver && typeof ResizeObserver !== "undefined") {
+        // Translated grips extend the scroll range. Remove their offsets before
+        // reading the browser's new scroll limit after content or panel reflow.
+        scrollObserver = new ResizeObserver(() => {
+          for (const corner of corners) corner.style.translate = "";
+          scroll();
+        });
+        scrollObserver.observe(panel);
+        for (const child of panel.children) {
+          if (!child.hasAttribute("data-resize-corner")) scrollObserver.observe(child);
+        }
+      }
     }
 
     restore();
@@ -152,15 +182,15 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
     observer?.observe(host ?? document.body);
     const listeners = new AbortController();
     const options = { signal: listeners.signal };
-    for (const handle of [grip, title]) {
+    for (const handle of [...corners, title]) {
       if (!handle) continue;
+      if (handle !== title) handle.addEventListener("dblclick", reset, options);
       handle.addEventListener("pointerdown", down, options);
       handle.addEventListener("pointermove", move, options);
       handle.addEventListener("pointerup", finish, options);
       handle.addEventListener("pointercancel", finish, options);
       handle.addEventListener("lostpointercapture", finish, options);
     }
-    grip.addEventListener("dblclick", reset, options);
     panel.addEventListener("scroll", scroll, options);
     window.addEventListener("keydown", key, { ...options, capture: true });
     window.addEventListener("blur", () => finish(), options);
@@ -168,6 +198,7 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
     return () => {
       listeners.abort();
       observer?.disconnect();
+      scrollObserver?.disconnect();
       finish();
       place();
       delete panel.dataset.dialogWindow;
@@ -178,6 +209,5 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
   }, [windowKey, placement, minWidth, minHeight, contained, titleSelector]);
 
   const hint = t(storageError ? "dialogWindow.storageError" : "dialogWindow.hint");
-  return <button ref={ref} className="ds-resize-grip" type="button" aria-label={t("dialogWindow.resize")}
-    title={hint} aria-description={hint} />;
+  return <ResizeCorners ref={ref} label={t("dialogWindow.resize")} hint={hint} />;
 }

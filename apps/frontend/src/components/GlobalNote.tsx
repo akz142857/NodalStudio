@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { readDialogSize, saveDialogSize } from "../design-system/dialog-geometry";
+import { ResizeCorners } from "../design-system/ResizeCorners";
+import { dragDialog, preferredDialogSize, readDialogSize, saveDialogSize, type DialogCorner, type DialogRect, type DialogSize } from "../design-system/dialog-geometry";
 import { Button } from "../design-system/Button";
 import "../design-system/pass-card.css";
 import { useI18n } from "../i18n";
@@ -62,7 +63,10 @@ export function GlobalNote({ note }: {
   const editor = useRef<HTMLTextAreaElement>(null);
   const preview = useRef<HTMLDivElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
-  const resizeDrag = useRef<{ x: number; y: number; width: number; height: number; scale: number }>(null);
+  const resizeDrag = useRef<{
+    id: number; handle: HTMLElement; x: number; y: number; corner: DialogCorner; scale: number; start: DialogRect;
+    originalSize?: DialogSize; originalPosition?: { top: number | null; right: number }; result?: DialogSize;
+  }>(null);
   const moveDrag = useRef<NoteDrag>(null);
   const lastAppendCount = useRef(new Map<GlobalNoteId, number>());
   const aliasInput = useRef<HTMLInputElement>(null);
@@ -270,6 +274,8 @@ export function GlobalNote({ note }: {
 
   const wasFullscreen = useRef(false);
   useLayoutEffect(() => {
+    // Closing or entering full screen can remove the captured corner before pointerup.
+    if (!note.open || fullscreen) resizeDrag.current = null;
     const entered = note.open && fullscreen && !wasFullscreen.current;
     wasFullscreen.current = note.open && fullscreen;
     if (!entered) return;
@@ -376,21 +382,71 @@ export function GlobalNote({ note }: {
     };
   }, [apple]);
 
-  function resize(width: number, height: number, scale: number) {
-    if (!panel.current) return;
-    const bounds = panel.current.getBoundingClientRect();
-    const availableWidth = Math.max(0, bounds.right / scale - panelGap);
-    const availableHeight = Math.max(0, (window.innerHeight - bounds.top) / scale - panelGap);
-    if (floatingPosition) {
-      setFloatingPosition({ top: docked ? null : bounds.top / scale, right: (window.innerWidth - bounds.right) / scale });
-    }
-    const next = {
-      width: Math.min(availableWidth, Math.max(minWidth, Math.round(width))),
-      height: Math.min(availableHeight, Math.max(minHeight, Math.round(height))),
+  function noteRect(element: HTMLElement, scale: number): DialogRect {
+    const rect = element.getBoundingClientRect();
+    return {
+      left: rect.left / scale - panelGap, top: rect.top / scale - dockTop,
+      width: rect.width / scale, height: rect.height / scale,
     };
-    setSize(next);
-    if (!resizeDrag.current) saveDialogSize("global-note", next);
   }
+
+  function resize(start: DialogRect, corner: DialogCorner, dx: number, dy: number, scale: number) {
+    const bounds = { width: window.innerWidth / scale - 2 * panelGap, height: window.innerHeight / scale - dockTop - panelGap };
+    const next = dragDialog(start, dx, dy, corner, bounds, { width: minWidth, height: minHeight });
+    // The upper edge can detach from the toolbar or snap back without moving the bottom edge.
+    if (corner.startsWith("n") && next.top <= dockSnapDistance) {
+      next.height += next.top;
+      next.top = 0;
+    }
+    const drag = resizeDrag.current;
+    if (next.width === start.width && next.height === start.height) {
+      if (drag?.result) {
+        setSize(drag.originalSize);
+        setFloatingPosition(drag.originalPosition);
+      }
+      return;
+    }
+    if (floatingPosition || next.top !== start.top || (corner.endsWith("e") && next.width !== start.width)) {
+      setFloatingPosition({
+        top: next.top <= dockSnapDistance ? null : dockTop + next.top,
+        right: panelGap + bounds.width - next.left - next.width,
+      });
+    }
+    const dimensions = preferredDialogSize(start, next, bounds, drag ? drag.originalSize : size);
+    setSize(dimensions);
+    return dimensions;
+  }
+
+  function cancelResize(pointerId: number) {
+    const drag = resizeDrag.current;
+    if (drag?.id !== pointerId) return;
+    resizeDrag.current = null;
+    if (drag.handle.hasPointerCapture(pointerId)) drag.handle.releasePointerCapture(pointerId);
+    setSize(drag.originalSize);
+    setFloatingPosition(drag.originalPosition);
+  }
+
+  // A pinned note can be resized while keyboard focus stays in the workspace.
+  useEffect(() => {
+    if (!note.open || fullscreen) return;
+    const cancel = () => {
+      if (resizeDrag.current) cancelResize(resizeDrag.current.id);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !resizeDrag.current || isKeyboardComposing(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
+    window.addEventListener("keydown", escape, true);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("resize", cancel);
+    return () => {
+      window.removeEventListener("keydown", escape, true);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("resize", cancel);
+    };
+  }, [note.open, fullscreen]);
 
   function moveNote(left: number, attemptedY: number, bounds: DOMRect, scale: number, drag?: NoteDrag) {
     const right = (window.innerWidth - left - bounds.width) / scale;
@@ -466,7 +522,7 @@ export function GlobalNote({ note }: {
         aria-keyshortcuts="Enter" title={t("globalNote.titleBarFullscreenHint")}
         onDoubleClick={() => changeFullscreen(!fullscreen)}
         onPointerDown={(event) => {
-          if (fullscreen || event.button !== 0 || event.isPrimary === false || !panel.current) return;
+          if (fullscreen || event.button !== 0 || event.isPrimary === false || resizeDrag.current || !panel.current) return;
           event.preventDefault();
           const { left, top } = panel.current.getBoundingClientRect();
           moveDrag.current = { pointerId: event.pointerId, offsetX: event.clientX - left, offsetY: event.clientY - top, docked };
@@ -692,32 +748,40 @@ export function GlobalNote({ note }: {
       {note.saving && <footer className="global-note-footer pass-card-footer ds-surface">
         <span role="status">{t("globalNote.saving")}</span>
       </footer>}
-      {!fullscreen && <button type="button" className="global-note-resize ds-resize-grip" aria-label={t("globalNote.resize")} title={t("globalNote.resizeHint")}
-        aria-description={t("globalNote.resizeHint")}
+      {!fullscreen && <ResizeCorners label={t("globalNote.resize")} hint={t("globalNote.resizeHint")}
         onDoubleClick={() => changeFullscreen(true)}
         onPointerDown={(event) => {
-          if (event.button !== 0 || !panel.current) return;
+          if (event.button !== 0 || event.isPrimary === false || resizeDrag.current || moveDrag.current || !panel.current) return;
           event.preventDefault();
-          const { width, height } = panel.current.getBoundingClientRect();
           const scale = appUiScale();
-          resizeDrag.current = { x: event.clientX, y: event.clientY, width: width / scale, height: height / scale, scale };
+          resizeDrag.current = {
+            id: event.pointerId, handle: event.currentTarget, x: event.clientX, y: event.clientY,
+            scale, start: noteRect(panel.current, scale),
+            corner: event.currentTarget.dataset.resizeCorner as DialogCorner, originalSize: size, originalPosition: floatingPosition,
+          };
           event.currentTarget.setPointerCapture(event.pointerId);
         }}
         onPointerMove={(event) => {
-          const start = resizeDrag.current;
-          if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-          resize(start.width + (start.x - event.clientX) / start.scale,
-            start.height + (event.clientY - start.y) / start.scale, start.scale);
+          const drag = resizeDrag.current;
+          if (drag?.id !== event.pointerId || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          drag.result = resize(drag.start, drag.corner, (event.clientX - drag.x) / drag.scale,
+            (event.clientY - drag.y) / drag.scale, drag.scale);
         }}
-        onPointerUp={() => { if (resizeDrag.current && size) saveDialogSize("global-note", size); }}
-        onLostPointerCapture={() => { resizeDrag.current = null; }}
+        onPointerUp={(event) => {
+          const drag = resizeDrag.current;
+          if (drag?.id !== event.pointerId) return;
+          resizeDrag.current = null;
+          if (drag.result) saveDialogSize("global-note", drag.result);
+        }}
+        onPointerCancel={(event) => cancelResize(event.pointerId)}
+        onLostPointerCapture={(event) => cancelResize(event.pointerId)}
         onKeyDown={(event) => {
           const direction = arrowOffsets[event.key];
-          if (!direction || !panel.current) return;
+          if (!direction || !panel.current || resizeDrag.current) return;
           event.preventDefault();
-          const { width, height } = panel.current.getBoundingClientRect();
           const scale = appUiScale();
-          resize(width / scale + direction[0] * 24, height / scale + direction[1] * 24, scale);
+          const next = resize(noteRect(panel.current, scale), "sw", -direction[0] * 24, direction[1] * 24, scale);
+          if (next) saveDialogSize("global-note", next);
         }} />}
     </section>, document.body)}
     {tabMenu && showTabMenu && <SchemaObjectMenu
