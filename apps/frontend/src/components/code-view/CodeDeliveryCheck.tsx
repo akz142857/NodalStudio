@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeReviewGit } from "../../platform/code-review";
@@ -231,6 +232,7 @@ function Checklist({ context: ctx, watchKey, reviewKey, notesKey, git, tasks, st
         </dl>
         <p>{t("codeDelivery.scope")}</p>
       </div>
+      <DialogGrip windowKey="code-delivery" minWidth={420} />
     </section>
   </ModalSurface>;
 }

@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeConflictApi } from "../../platform/code-review";
@@ -186,6 +187,7 @@ export function CodeConflictResolver({ api, projectId, path, indexRevision, busy
               </Button>}
             </footer>
           </>}
+      <DialogGrip windowKey="code-conflict" minWidth={520} />
     </div>
   </ModalSurface>;
 }

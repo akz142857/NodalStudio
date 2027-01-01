@@ -2837,8 +2837,8 @@
 .code-definition-dialog.code-recovery-dialog {
   display: flex;
   flex-direction: column;
-  inline-size: min(920px, 92vw);
-  block-size: min(720px, 84vh);
+  inline-size: min(920px, calc(var(--ds-viewport-width) * .92));
+  block-size: min(720px, calc(var(--ds-viewport-height) * .84));
 }
 
 .code-definition-dialog p { margin: 0; color: var(--ds-secondary); }
@@ -3349,7 +3349,7 @@
 }
 
 .code-definition-dialog.code-stage-hunks {
-  width: min(700px, 92vw);
+  width: min(700px, calc(var(--ds-viewport-width) * .92));
   overflow-wrap: anywhere;
 }
 

@@ -225,6 +225,7 @@ describe("ViewDesigner", () => {
     rerender(<Harness {...props} snapshot={{ ...pgSnapshot, id: "new" }} view={changed} />);
     fireEvent.click(screen.getByRole("button", { name: "Compare definitions" }));
     const dialog = within(screen.getByRole("dialog", { name: "Compare definitions" }));
+    expect(dialog.getByRole("button", { name: "Resize window" }).parentElement).toHaveAttribute("data-dialog-window", "view-compare");
     expect(dialog.getByLabelText("Current snapshot · generated SQL")).toHaveTextContent(changed.definition);
     expect(dialog.getByLabelText("Local draft · generated SQL")).toHaveTextContent("security_barrier = true");
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));

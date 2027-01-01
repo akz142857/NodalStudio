@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeStageHunk } from "../../platform/code-review";
@@ -80,6 +81,7 @@ export function CodeStageHunks({ path, hunks, disabled, onStage }: {
             onStage([...selected]);
           }}>{t("codeReview.gitReview.hunksSubmit", { count: formatNumber(selected.size) })}</Button>
         </div>
+        <DialogGrip windowKey="code-stage-hunks" minWidth={420} />
       </div>
     </ModalSurface>}
   </>;

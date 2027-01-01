@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { NodalStudioPlatform, WriteAuditLogEntry } from "../../platform";
@@ -113,6 +114,7 @@ export function WriteAuditDialog({ platform, sourceId, sourceLabel, parentId, op
         </div>
         <Records key={JSON.stringify([selected, operationId])} platform={platform} sourceId={selected} operationId={operationId} />
         <p className="db-audit-note">{t("databaseAudit.note")}</p>
+        <DialogGrip windowKey="database-audit" minWidth={420} />
       </section>
     </div>
   </ModalSurface>;

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
 import { useOptionalQueryClient } from "../../../lib/github-sync";
@@ -175,6 +176,7 @@ export function CodePrCloseout(props: Props) {
             </div>}
           </>}
         </div>
+        <DialogGrip windowKey="pr-closeout" minWidth={420} />
       </div>
     </ModalSurface>}
   </>;

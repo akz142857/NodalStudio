@@ -1,5 +1,6 @@
 import { useContext, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
@@ -141,6 +142,7 @@ function EvidenceAction({ input, disabled, reason, onReloadReview }: {
             </Button>}
           </>}
         </div>
+        <DialogGrip windowKey="migration-evidence" titleSelector=".migration-evidence-title" />
       </section>
     </ModalSurface>}
   </>;

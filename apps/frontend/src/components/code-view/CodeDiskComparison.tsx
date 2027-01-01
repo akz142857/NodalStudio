@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
@@ -37,6 +38,7 @@ export function CompareWithDisk({ api, item, close }: { api: CodeReviewPlatform;
         {copyStatus && <span role="status">{copyStatus}</span>}
         <Button data-modal-focus onClick={close}>{t("codeReview.editor.close")}</Button>
       </div>
+      <DialogGrip windowKey="code-disk-comparison" minWidth={440} />
     </div>
   </ModalSurface>;
 }

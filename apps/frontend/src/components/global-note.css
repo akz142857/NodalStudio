@@ -1,3 +1,11 @@
+/* The note owns these values. Preserve var() fallbacks until the first resize. */
+@property --note-top { syntax: "*"; inherits: false; }
+@property --note-right { syntax: "*"; inherits: false; }
+@property --note-width { syntax: "*"; inherits: false; }
+@property --note-height { syntax: "*"; inherits: false; }
+@property --note-preferred-width { syntax: "*"; inherits: false; }
+@property --note-preferred-height { syntax: "*"; inherits: false; }
+
 .global-note-panel {
   --note-preferred-width: var(--note-width, 460px);
   --note-preferred-height: var(--note-height, min(560px, calc(var(--ds-viewport-height) * .68)));

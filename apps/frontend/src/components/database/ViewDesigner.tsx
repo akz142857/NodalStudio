@@ -1172,6 +1172,7 @@ export function ViewDesigner({
               <div className="db-workbench-dialog-actions">
                 <button type="button" data-modal-focus onClick={() => setReview(undefined)}>{t("business.close")}</button>
               </div>
+              <DialogGrip windowKey="view-compare" titleSelector=".obj-confirm-heading" />
             </section>
           </div>
         </ModalSurface>

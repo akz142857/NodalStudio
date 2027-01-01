@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { ConnectionEnvironment, DatabaseSnapshot, DataSourceProfile, NodalStudioPlatform } from "../../platform/types";
@@ -142,6 +143,7 @@ export function DatabaseCheck({ api, platform, snapshot, profile, parent, enviro
                 {t("codeDb.run")}
               </Button>}
       </footer>
+      <DialogGrip windowKey="code-db-review" minWidth={420} />
     </div>
   </ModalSurface>;
 }

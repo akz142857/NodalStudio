@@ -1,40 +1,36 @@
-button.ds-resize-grip[type="button"] {
+/* Keep each drag update local to the panel, even with thousands of descendants. */
+@property --dialog-left { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --dialog-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --dialog-width { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --dialog-height { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+/* Trim the inward tip of each hit area to leave adjacent controls clickable. */
+.ds-resize-grip[data-resize-corner] {
   position: absolute;
   z-index: 2;
-  bottom: 0;
-  left: 0;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  min-height: 24px;
+  width: 18px;
+  height: 18px;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--ds-radius-small);
-  color: var(--ds-text);
+  border-radius: 0;
   background: transparent;
   cursor: nesw-resize;
   touch-action: none;
+  user-select: none;
+  clip-path: polygon(0 0, 100% 0, 100% 33%, 33% 100%, 0 100%);
 }
-.ds-resize-grip::before {
-  width: 12px;
-  height: 12px;
-  translate: -2px 2px;
-  opacity: .28;
-  transition: opacity var(--ds-motion-fast) var(--ds-ease-out);
-  background: linear-gradient(45deg, transparent 20%, currentColor 22% 29%, transparent 31% 45%, currentColor 47% 54%, transparent 56%);
-  content: "";
-}
+.ds-resize-grip[data-resize-corner="nw"] { top: 0; left: 0; cursor: nwse-resize; }
+.ds-resize-grip[data-resize-corner="ne"] { top: 0; right: 0; rotate: 90deg; }
+.ds-resize-grip[data-resize-corner="se"] { bottom: 0; right: 0; rotate: 180deg; cursor: nwse-resize; }
+.ds-resize-grip[data-resize-corner="sw"] { bottom: 0; left: 0; rotate: 270deg; }
 button.ds-resize-grip[type="button"]:is(:hover, :active):not(:disabled) { background: transparent; }
-.ds-resize-grip:is(:hover, :active, :focus-visible)::before { opacity: 1; }
-.ds-resize-grip:focus-visible { outline-offset: var(--ds-focus-inset); }
-
-@media (prefers-contrast: more), (forced-colors: active) {
-  .ds-resize-grip::before { opacity: 1; }
-}
-@media (forced-colors: active) {
-  .ds-resize-grip::before { background: none; border-inline-start: 1px solid; border-block-end: 1px solid; }
+button.ds-resize-grip:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+  clip-path: none;
 }
 
 [data-dialog-relative] { position: relative; }
@@ -66,13 +62,6 @@ button.ds-resize-grip[type="button"]:is(:hover, :active):not(:disabled) { backgr
   transition-property: background-color, color, border-color, box-shadow;
 }
 [data-dialog-contained][data-dialog-placed] { position: absolute !important; }
-[data-dialog-window] > :is(footer, .agents-task-actions, .terminal-dialog-actions, .code-review-note-actions),
-[data-dialog-window] .ops-modal-footer,
-[data-dialog-window] .connection-sheet-footer,
-[data-dialog-window] .pass-card-footer {
-  padding-inline-start: 36px;
-}
-[data-dialog-window] > form > footer { padding-inline-start: 12px; }
 [data-dialog-window] > [data-dialog-titlebar] { flex-shrink: 0; }
 [data-dialog-window]:is(.command-palette, .terminal-palette, .code-quick-open, .table-data-statement) {
   padding-bottom: 28px;
@@ -108,8 +97,12 @@ button.ds-resize-grip[type="button"]:is(:hover, :active):not(:disabled) { backgr
   min-height: 0;
   max-height: none;
 }
+/* Only these two previews consume the panel height inside the content tree. */
+[data-dialog-placed]:is(.write-sql-dialog, .agent-preview-dialog) {
+  --dialog-preview-height: var(--dialog-height);
+}
 [data-dialog-placed] :is(.write-sql-statement-list, .agent-preview-prompt) {
-  max-height: max(160px, calc(var(--dialog-height) - 300px));
+  max-height: max(160px, calc(var(--dialog-preview-height) - 300px));
 }
 [data-dialog-placed]:is(.code-project-group-form, .code-definition-dialog, .relationship-dialog) {
   align-content: start;

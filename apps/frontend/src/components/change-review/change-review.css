@@ -236,11 +236,21 @@
   .review-columns:has(.review-empty) .review-queue { grid-template-rows: auto; }
 }
 
+.ds-modal-root[open]:has(> .review-previous) {
+  display: grid;
+  place-items: center;
+  background: var(--ds-overlay);
+}
 .review-previous {
-  width: min(600px, 92vw); max-height: 80vh; overflow: auto; overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  width: min(600px, calc(var(--ds-viewport-width) * .92));
+  max-height: calc(var(--ds-viewport-height) * .8);
+  overflow-wrap: anywhere;
   padding: var(--ds-space-5); color: var(--ds-text); background: var(--ds-surface);
   border: 1px solid var(--ds-border); border-radius: var(--ds-radius-dialog);
 }
+.review-previous-body { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .review-previous header { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-3); }
 .review-previous h3 { margin-top: var(--ds-space-3); }
 .review-previous dl > div { display: grid; grid-template-columns: 1fr 2fr; gap: 6px; border-top: 1px solid var(--ds-separator); padding-block: 6px; }

@@ -5,6 +5,7 @@ import {
   createGlobalNote, legacyGlobalNoteIds, listGlobalNotes, listRemovedGlobalNotes, loadGlobalNote, removeGlobalNote, saveGlobalNote,
   setGlobalNoteAlias, undoGlobalNoteRemoval, type GlobalNoteDocument, type GlobalNoteEntry, type GlobalNoteId, type RemovedGlobalNote,
 } from "../platform/global-note";
+import { readDialogSize } from "../design-system/dialog-geometry";
 import { GlobalNote } from "./GlobalNote";
 import { usesAppleKeyboard } from "./command-shortcuts";
 import { useGlobalNote } from "./use-global-note";
@@ -631,8 +632,8 @@ describe("global Markdown note", () => {
     const panel = screen.getByRole("region", { name: "Note" });
     const handle = screen.getByRole("button", { name: "Resize note" });
     vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(500, 60, 460, 480));
-    Object.assign(handle, { setPointerCapture: vi.fn(), hasPointerCapture: () => true });
-    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 506, clientY: 532 });
+    Object.assign(handle, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() });
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, isPrimary: true, clientX: 506, clientY: 532 });
     fireEvent.pointerMove(handle, { pointerId: 1, clientX: 466, clientY: 592 });
     expect(panel.style.getPropertyValue("--note-width")).toBe("500px");
     expect(panel.style.getPropertyValue("--note-height")).toBe("540px");
@@ -648,6 +649,58 @@ describe("global Markdown note", () => {
     expect(screen.getByRole("textbox", { name: "Markdown note" })).toBe(editor);
     fireEvent.keyDown(editor, { key: "Escape" });
     expect(screen.getByRole("button", { name: "Note" })).toHaveFocus();
+  });
+
+  it("detaches the note from the top right, preserves its bottom left and cancels a second resize", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    await screen.findByRole("textbox", { name: "Markdown note" });
+    const panel = screen.getByRole("region", { name: "Note" });
+    const corner = panel.querySelector<HTMLElement>('[data-resize-corner="ne"]')!;
+    const rect = vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 8, 460, 480));
+    Object.assign(corner, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() });
+    const start = { pointerId: 1, button: 0, isPrimary: true, clientX: 652, clientY: 16 };
+    fireEvent.pointerDown(corner, start);
+    fireEvent.pointerMove(corner, { ...start, clientX: 692, clientY: 76 });
+    expect(panel).not.toHaveAttribute("data-docked");
+    expect(panel.style.getPropertyValue("--note-top")).toBe("68px");
+    expect(panel.style.getPropertyValue("--note-right")).toBe(window.innerWidth - 700 + "px");
+    expect(panel.style.getPropertyValue("--note-height")).toBe("420px");
+    expect(panel.style.getPropertyValue("--note-width")).toBe("500px");
+    fireEvent.pointerUp(corner, start);
+    expect(readDialogSize("global-note")).toEqual({ width: 500, height: 420 });
+    rect.mockReturnValue(new DOMRect(200, 68, 500, 420));
+    fireEvent.pointerDown(corner, start);
+    fireEvent.pointerMove(corner, { ...start, clientY: -100 });
+    expect(panel).toHaveAttribute("data-docked");
+    fireEvent.pointerCancel(corner, start);
+    expect(panel.style.getPropertyValue("--note-top")).toBe("68px");
+    expect(panel.style.getPropertyValue("--note-height")).toBe("420px");
+  });
+
+  it("cancels an interrupted resize even when focus is outside a pinned note", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    await screen.findByRole("textbox", { name: "Markdown note" });
+    const panel = screen.getByRole("region", { name: "Note" });
+    fireEvent.click(panel.querySelector(".global-note-pin")!);
+    const outside = screen.getByRole("button", { name: "Workspace control" });
+    outside.focus();
+    const handle = panel.querySelector<HTMLElement>('[data-resize-corner="nw"]')!;
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 8, 460, 480));
+    Object.assign(handle, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() });
+    const start = { pointerId: 1, button: 0, isPrimary: true, clientX: 208, clientY: 16 };
+    for (const cancel of [() => fireEvent.keyDown(outside, { key: "Escape" }), () => fireEvent.blur(window), () => fireEvent.resize(window)]) {
+      fireEvent.pointerDown(handle, start);
+      fireEvent.pointerMove(handle, { ...start, clientX: 248, clientY: 76 });
+      expect(panel.style.getPropertyValue("--note-width")).toBe("420px");
+      cancel();
+      fireEvent.pointerUp(handle, start);
+      expect(panel).toHaveAttribute("data-docked");
+      expect(panel.style.getPropertyValue("--note-width")).toBe("");
+      expect(readDialogSize("global-note")).toBeUndefined();
+      expect(outside).toHaveFocus();
+    }
   });
 
   it("resists leaving the toolbar, snaps back, and preserves floating position at UI zoom", async () => {
@@ -685,6 +738,7 @@ describe("global Markdown note", () => {
       expect(Number.parseFloat(panel.style.getPropertyValue("--note-right"))).toBeCloseTo((window.innerWidth - 840) / 1.25);
 
       fireEvent.pointerMove(header, { pointerId: 1, clientX: -1000, clientY: 1500 });
+      expect(bounds).toHaveBeenCalledTimes(1);
       fireEvent.pointerUp(header, { pointerId: 1 });
       expect(header).not.toHaveAttribute("data-moving");
       const top = panel.style.getPropertyValue("--note-top");
@@ -704,6 +758,16 @@ describe("global Markdown note", () => {
       expect(strap()).not.toBeInTheDocument();
 
       bounds.mockReturnValue(new DOMRect(10, 140, 440, 500));
+      const release = vi.fn();
+      Object.assign(header, { hasPointerCapture: () => true, releasePointerCapture: release });
+      fireEvent.pointerDown(header, { pointerId: 3, button: 0, isPrimary: true, clientX: 35, clientY: 160 });
+      fireEvent.pointerMove(header, { pointerId: 3, clientX: 100, clientY: 38 });
+      expect(panel).toHaveAttribute("data-docked");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(release).toHaveBeenCalledWith(3);
+      expect(panel).not.toHaveAttribute("data-docked");
+      expect(panel.style.getPropertyValue("--note-top")).toBe(top);
+      expect(panel.style.getPropertyValue("--note-right")).toBe(right);
       fireEvent.pointerDown(header, { pointerId: 4, button: 0, isPrimary: true, clientX: 35, clientY: 160 });
       fireEvent.pointerMove(header, { pointerId: 4, clientX: 100, clientY: 38 });
       expect(panel).toHaveAttribute("data-docked");

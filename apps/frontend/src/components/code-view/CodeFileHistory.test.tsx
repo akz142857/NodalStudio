@@ -36,6 +36,24 @@ function setup() {
 
 afterEach(cleanup);
 
+it("keeps the window position through a refresh but drops it on close", async () => {
+  const view = setup();
+  const grip = () => screen.getByRole("button", { name: "Resize window" });
+  const panel = () => grip().parentElement!;
+  view.open();
+  await screen.findByTestId("revision");
+  expect(panel().querySelectorAll("[data-resize-corner]")).toHaveLength(4);
+  vi.spyOn(panel(), "getBoundingClientRect").mockReturnValue(new DOMRect(120, 80, 640, 440));
+  fireEvent.keyDown(grip(), { key: "ArrowLeft", shiftKey: true });
+  expect(panel().style.getPropertyValue("--dialog-left")).toBe("104px");
+  fireEvent.click(screen.getByText("Refresh history"));
+  await screen.findByTestId("revision");
+  expect(panel().style.getPropertyValue("--dialog-left")).toBe("104px");
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  view.open();
+  expect(panel()).not.toHaveAttribute("data-dialog-placed");
+});
+
 it("loads nothing until requested and compares any two immutable revisions in either direction", async () => {
   const view = setup();
   expect(view.list).not.toHaveBeenCalled();

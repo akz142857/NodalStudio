@@ -39,11 +39,25 @@ export function fitDialog(size: DialogSize & Partial<Pick<DialogRect, "left" | "
   };
 }
 
-// A lower-left grip keeps the top right corner stationary.
-export function dragDialog(start: DialogRect, dx: number, dy: number, resize: boolean, bounds: DialogSize, min: DialogSize): DialogRect {
-  if (!resize) return fitDialog({ ...start, left: start.left + dx, top: start.top + dy }, bounds, start);
+export const dialogCorners = ["nw", "ne", "se", "sw"] as const;
+export type DialogCorner = typeof dialogCorners[number];
+
+// A temporary viewport limit must not replace the preference on an unchanged axis.
+export function preferredDialogSize(start: DialogSize, next: DialogSize, bounds: DialogSize, previous?: DialogSize): DialogSize {
+  return {
+    width: next.width === start.width && previous && previous.width > bounds.width ? previous.width : next.width,
+    height: next.height === start.height && previous && previous.height > bounds.height ? previous.height : next.height,
+  };
+}
+
+// Clamp each moving edge against the available space from its fixed opposite edge.
+export function dragDialog(start: DialogRect, dx: number, dy: number, action: DialogCorner | "move", bounds: DialogSize, min: DialogSize): DialogRect {
+  if (action === "move") return fitDialog({ ...start, left: start.left + dx, top: start.top + dy }, bounds, start);
+  const west = action.endsWith("w");
+  const north = action.startsWith("n");
   const right = start.left + start.width;
-  const width = clamp(start.width - dx, Math.min(start.width, min.width), right);
-  const height = clamp(start.height + dy, Math.min(start.height, min.height), bounds.height - start.top);
-  return { left: right - width, top: start.top, width, height };
+  const bottom = start.top + start.height;
+  const width = clamp(start.width + (west ? -dx : dx), Math.min(start.width, min.width), west ? right : bounds.width - start.left);
+  const height = clamp(start.height + (north ? -dy : dy), Math.min(start.height, min.height), north ? bottom : bounds.height - start.top);
+  return { left: west ? right - width : start.left, top: north ? bottom - height : start.top, width, height };
 }

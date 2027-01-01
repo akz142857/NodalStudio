@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from
 import { useQuery } from "@tanstack/react-query";
 import { openPlatformExternalUrl } from "../../platform/open-external-url";
 import { Button } from "../../design-system/Button";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeReviewVersion } from "../../platform/code-review";
@@ -273,6 +274,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
         {returned > 0 && onSend && !deleting && <Button variant="primary" size="small" disabled={locked} onClick={() => void resend()}>
           {t("codeReview.round.resend", { count: returned })}</Button>}
       </footer>
+      <DialogGrip windowKey="code-round" minWidth={520} />
     </div>
   </ModalSurface>;
 }

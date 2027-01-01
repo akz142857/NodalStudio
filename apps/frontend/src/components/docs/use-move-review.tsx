@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -43,6 +44,7 @@ export function useMoveReview(session: Session) {
           <Button data-modal-focus onClick={() => review.decide(false)}>{t("docs.cancel")}</Button>
           <Button variant="primary" onClick={() => review.decide(true)}>{t("docs.impact.continue")}</Button>
         </footer>
+        <DialogGrip windowKey="docs-move-review" />
       </section>
     </div>
   </ModalSurface>;
