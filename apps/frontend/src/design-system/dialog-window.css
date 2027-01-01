@@ -4,7 +4,8 @@
 @property --dialog-width { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --dialog-height { syntax: "<length>"; inherits: false; initial-value: 0px; }
 
-/* Trim the inward tip of each hit area to leave adjacent controls clickable. */
+/* Clip the inward corner so adjacent controls stay clickable. Rotating the
+   grips adds a pixel of scrollable overflow in WebKit at fractional zoom. */
 .ds-resize-grip[data-resize-corner] {
   position: absolute;
   z-index: 2;
@@ -20,12 +21,29 @@
   cursor: nesw-resize;
   touch-action: none;
   user-select: none;
+}
+.ds-resize-grip[data-resize-corner="nw"] {
+  top: 0;
+  left: 0;
+  cursor: nwse-resize;
   clip-path: polygon(0 0, 100% 0, 100% 33%, 33% 100%, 0 100%);
 }
-.ds-resize-grip[data-resize-corner="nw"] { top: 0; left: 0; cursor: nwse-resize; }
-.ds-resize-grip[data-resize-corner="ne"] { top: 0; right: 0; rotate: 90deg; }
-.ds-resize-grip[data-resize-corner="se"] { bottom: 0; right: 0; rotate: 180deg; cursor: nwse-resize; }
-.ds-resize-grip[data-resize-corner="sw"] { bottom: 0; left: 0; rotate: 270deg; }
+.ds-resize-grip[data-resize-corner="ne"] {
+  top: 0;
+  right: 0;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 67% 100%, 0 33%);
+}
+.ds-resize-grip[data-resize-corner="se"] {
+  bottom: 0;
+  right: 0;
+  cursor: nwse-resize;
+  clip-path: polygon(67% 0, 100% 0, 100% 100%, 0 100%, 0 67%);
+}
+.ds-resize-grip[data-resize-corner="sw"] {
+  bottom: 0;
+  left: 0;
+  clip-path: polygon(0 0, 33% 0, 100% 67%, 100% 100%, 0 100%);
+}
 button.ds-resize-grip[type="button"]:is(:hover, :active):not(:disabled) { background: transparent; }
 button.ds-resize-grip:focus-visible {
   outline: var(--ds-focus-ring);
