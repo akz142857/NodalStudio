@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { ResizeCorners } from "../design-system/ResizeCorners";
 import { dragDialog, preferredDialogSize, readDialogSize, saveDialogSize, type DialogCorner, type DialogRect, type DialogSize } from "../design-system/dialog-geometry";
@@ -16,6 +16,9 @@ import type { useGlobalNote } from "./use-global-note";
 import { globalNoteCreateLimit, type GlobalNoteEntry, type GlobalNoteId, type RemovedGlobalNote } from "../platform/global-note";
 import "./global-note.css";
 
+// Window geometry changes independently of the Markdown preview.
+const NoteMarkdown = memo(MarkdownContent);
+
 const panelGap = 8;
 const dockSnapDistance = 8;
 const dockReleaseDistance = 24;
@@ -28,7 +31,11 @@ const arrowOffsets: Record<string, [number, number]> = {
   ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
 
-type NoteDrag = { pointerId: number; offsetX: number; offsetY: number; docked: boolean };
+type NotePosition = { top: number | null; right: number };
+type NoteDrag = {
+  pointerId: number; handle: HTMLElement; offsetX: number; offsetY: number; docked: boolean;
+  bounds: DOMRect; scale: number; originalPosition?: NotePosition;
+};
 
 function copyCode(text: string) {
   void navigator.clipboard?.writeText(text).catch(() => {});
@@ -65,7 +72,7 @@ export function GlobalNote({ note }: {
   const returnFocus = useRef<HTMLElement | null>(null);
   const resizeDrag = useRef<{
     id: number; handle: HTMLElement; x: number; y: number; corner: DialogCorner; scale: number; start: DialogRect;
-    originalSize?: DialogSize; originalPosition?: { top: number | null; right: number }; result?: DialogSize;
+    originalSize?: DialogSize; originalPosition?: NotePosition; result?: DialogSize;
   }>(null);
   const moveDrag = useRef<NoteDrag>(null);
   const lastAppendCount = useRef(new Map<GlobalNoteId, number>());
@@ -78,7 +85,7 @@ export function GlobalNote({ note }: {
   const { fullscreen, setFullscreen, previewing, setPreviewing } = note;
   const [pinned, setPinned] = useState(false);
   const [anchorPosition, setAnchorPosition] = useState<{ top: number; right: number }>();
-  const [floatingPosition, setFloatingPosition] = useState<{ top: number | null; right: number }>();
+  const [floatingPosition, setFloatingPosition] = useState<NotePosition>();
   const [moving, setMoving] = useState(false);
   const [size, setSize] = useState(() => readDialogSize("global-note"));
   const [rename, setRename] = useState<{ id: GlobalNoteId; value: string; failed?: boolean }>();
@@ -426,14 +433,15 @@ export function GlobalNote({ note }: {
     setFloatingPosition(drag.originalPosition);
   }
 
-  // A pinned note can be resized while keyboard focus stays in the workspace.
+  // A pinned note can be dragged while keyboard focus stays in the workspace.
   useEffect(() => {
     if (!note.open || fullscreen) return;
     const cancel = () => {
       if (resizeDrag.current) cancelResize(resizeDrag.current.id);
+      if (moveDrag.current) finishMove(moveDrag.current.pointerId, true);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !resizeDrag.current || isKeyboardComposing(event)) return;
+      if (event.key !== "Escape" || (!resizeDrag.current && !moveDrag.current) || isKeyboardComposing(event)) return;
       event.preventDefault();
       event.stopPropagation();
       cancel();
@@ -445,6 +453,7 @@ export function GlobalNote({ note }: {
       window.removeEventListener("keydown", escape, true);
       window.removeEventListener("blur", cancel);
       window.removeEventListener("resize", cancel);
+      cancel();
     };
   }, [note.open, fullscreen]);
 
@@ -462,15 +471,21 @@ export function GlobalNote({ note }: {
       drag.offsetY += (attemptedTop - top) * scale;
       drag.docked = shouldDock;
     }
-    setFloatingPosition({
+    const next = {
       top: shouldDock ? null : Math.max(detachedTop, Math.min(top, maxTop)),
       right: Math.max(panelGap, Math.min(right, maxRight)),
-    });
+    };
+    setFloatingPosition(current => current?.top === next.top && current.right === next.right ? current : next);
   }
 
-  function finishMove(pointerId: number) {
-    if (moveDrag.current?.pointerId !== pointerId) return;
+  function finishMove(pointerId: number, cancelled = false) {
+    const drag = moveDrag.current;
+    if (drag?.pointerId !== pointerId) return;
     moveDrag.current = null;
+    if (cancelled) {
+      if (drag.handle.hasPointerCapture(pointerId)) drag.handle.releasePointerCapture(pointerId);
+      setFloatingPosition(drag.originalPosition);
+    }
     setMoving(false);
   }
 
@@ -522,21 +537,24 @@ export function GlobalNote({ note }: {
         aria-keyshortcuts="Enter" title={t("globalNote.titleBarFullscreenHint")}
         onDoubleClick={() => changeFullscreen(!fullscreen)}
         onPointerDown={(event) => {
-          if (fullscreen || event.button !== 0 || event.isPrimary === false || resizeDrag.current || !panel.current) return;
+          if (fullscreen || event.button !== 0 || event.isPrimary === false || resizeDrag.current || moveDrag.current || !panel.current) return;
           event.preventDefault();
-          const { left, top } = panel.current.getBoundingClientRect();
-          moveDrag.current = { pointerId: event.pointerId, offsetX: event.clientX - left, offsetY: event.clientY - top, docked };
+          const bounds = panel.current.getBoundingClientRect();
+          moveDrag.current = {
+            pointerId: event.pointerId, handle: event.currentTarget, bounds, scale: appUiScale(), docked,
+            offsetX: event.clientX - bounds.left, offsetY: event.clientY - bounds.top, originalPosition: floatingPosition,
+          };
           event.currentTarget.setPointerCapture(event.pointerId);
           setMoving(true);
         }}
         onPointerMove={(event) => {
           const move = moveDrag.current;
           if (fullscreen || !move || move.pointerId !== event.pointerId || !panel.current) return;
-          moveNote(event.clientX - move.offsetX, event.clientY - move.offsetY, panel.current.getBoundingClientRect(), appUiScale(), move);
+          moveNote(event.clientX - move.offsetX, event.clientY - move.offsetY, move.bounds, move.scale, move);
         }}
         onPointerUp={(event) => finishMove(event.pointerId)}
-        onPointerCancel={(event) => finishMove(event.pointerId)}
-        onLostPointerCapture={(event) => finishMove(event.pointerId)}
+        onPointerCancel={(event) => finishMove(event.pointerId, true)}
+        onLostPointerCapture={(event) => finishMove(event.pointerId, true)}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget || isKeyboardComposing(event.nativeEvent)) return;
           if (event.key === "Enter") {
@@ -691,7 +709,7 @@ export function GlobalNote({ note }: {
           <div key={`preview-${note.slot}`} ref={preview} className="global-note-preview" role="region" aria-label={t("globalNote.markdownPreview")} tabIndex={0}
             onScroll={(event) => previewPositions.current.set(note.slot, event.currentTarget.scrollTop)}>
             {note.markdown.trim()
-              ? <MarkdownContent text={note.markdown} onCopy={copyCode} allowRemoteImages={false} headingPrefix={`${panelId}-${note.slot}-heading-`} />
+              ? <NoteMarkdown text={note.markdown} onCopy={copyCode} allowRemoteImages={false} headingPrefix={`${panelId}-${note.slot}-heading-`} />
               : <p className="global-note-loading">{t("globalNote.emptyPreview")}</p>}
           </div>}
       </div>}

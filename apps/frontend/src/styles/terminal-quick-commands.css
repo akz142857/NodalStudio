@@ -61,6 +61,9 @@
 .qc-results { padding: var(--ds-space-1) var(--ds-space-2); }
 .qc-results .ds-empty-state { height: 100%; }
 .qc-item {
+  /* The name and command each occupy one line, separated by a 2px gap. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc((var(--ds-text-body) + var(--ds-text-control)) * var(--ds-leading) + 2px);
   position: relative;
   display: flex;
   align-items: center;

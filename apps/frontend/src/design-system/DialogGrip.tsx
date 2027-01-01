@@ -10,6 +10,7 @@ const arrows: Record<string, [number, number]> = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
 const gap = 8;
+const fields = ["left", "top", "width", "height"] as const;
 
 export type DialogPlacement = RefObject<DialogRect | undefined>;
 
@@ -65,13 +66,16 @@ export function DialogGrip({ windowKey, placement, minWidth = 340, minHeight = 2
       }, bounds, { width, height });
     }
 
+    let placed: DialogRect | undefined;
     function place(rect?: DialogRect) {
-      panel.toggleAttribute("data-dialog-placed", !!rect);
-      for (const field of ["left", "top", "width", "height"] as const) {
+      if (!!placed !== !!rect) panel.toggleAttribute("data-dialog-placed", !!rect);
+      for (const field of fields) {
+        if (rect?.[field] === placed?.[field]) continue;
         const variable = "--dialog-" + field;
         if (rect) panel.style.setProperty(variable, (rect[field] + (field === "left" || field === "top" ? gap : 0)) + "px");
         else panel.style.removeProperty(variable);
       }
+      placed = rect;
     }
 
     function restore() {

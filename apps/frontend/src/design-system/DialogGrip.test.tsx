@@ -84,6 +84,20 @@ it.each([
   expect(readDialogSize("editor")).toBeUndefined();
 });
 
+it("only writes changed coordinates and stops writing at the viewport edge", () => {
+  const { title, panel } = fixture();
+  const start = { pointerId: 3, button: 0, isPrimary: true, clientX: 300, clientY: 110 };
+  fireEvent.pointerDown(title, start);
+  fireEvent.pointerMove(title, { ...start, clientX: 250 });
+  const write = vi.spyOn(panel.style, "setProperty");
+  fireEvent.pointerMove(title, { ...start, clientX: 0 });
+  expect(write).toHaveBeenCalledExactlyOnceWith("--dialog-left", "8px");
+  write.mockClear();
+  fireEvent.pointerMove(title, { ...start, clientX: -50 });
+  expect(write).not.toHaveBeenCalled();
+  fireEvent.pointerUp(title, start);
+});
+
 it("keeps all four corners on a scrolling panel and rolls back a cancelled resize", () => {
   const { panel } = fixture();
   panel.scrollTop = 130;

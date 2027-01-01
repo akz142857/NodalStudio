@@ -738,6 +738,7 @@ describe("global Markdown note", () => {
       expect(Number.parseFloat(panel.style.getPropertyValue("--note-right"))).toBeCloseTo((window.innerWidth - 840) / 1.25);
 
       fireEvent.pointerMove(header, { pointerId: 1, clientX: -1000, clientY: 1500 });
+      expect(bounds).toHaveBeenCalledTimes(1);
       fireEvent.pointerUp(header, { pointerId: 1 });
       expect(header).not.toHaveAttribute("data-moving");
       const top = panel.style.getPropertyValue("--note-top");
@@ -757,6 +758,16 @@ describe("global Markdown note", () => {
       expect(strap()).not.toBeInTheDocument();
 
       bounds.mockReturnValue(new DOMRect(10, 140, 440, 500));
+      const release = vi.fn();
+      Object.assign(header, { hasPointerCapture: () => true, releasePointerCapture: release });
+      fireEvent.pointerDown(header, { pointerId: 3, button: 0, isPrimary: true, clientX: 35, clientY: 160 });
+      fireEvent.pointerMove(header, { pointerId: 3, clientX: 100, clientY: 38 });
+      expect(panel).toHaveAttribute("data-docked");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(release).toHaveBeenCalledWith(3);
+      expect(panel).not.toHaveAttribute("data-docked");
+      expect(panel.style.getPropertyValue("--note-top")).toBe(top);
+      expect(panel.style.getPropertyValue("--note-right")).toBe(right);
       fireEvent.pointerDown(header, { pointerId: 4, button: 0, isPrimary: true, clientX: 35, clientY: 160 });
       fireEvent.pointerMove(header, { pointerId: 4, clientX: 100, clientY: 38 });
       expect(panel).toHaveAttribute("data-docked");
